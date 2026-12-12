@@ -11,6 +11,12 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 pub(crate) const LAUNCH_CONFIG_FILE: &str = "launch.local.json";
+pub(crate) const WEBVIEW2_USER_DATA_FOLDER_ENV: &str = "WEBVIEW2_USER_DATA_FOLDER";
+
+/// 清理可能从父进程继承的 WebView2 全局数据目录环境变量，避免覆盖显式 data_directory 或污染子进程。
+pub(crate) fn sanitize_webview_env() {
+    std::env::remove_var(WEBVIEW2_USER_DATA_FOLDER_ENV);
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,13 +68,12 @@ impl LaunchConfig {
         }
     }
 
-    /// 内嵌浏览器内核的数据始终放在实例根目录下，不落到系统盘。
-    pub(crate) fn configure_webview_dir(&self) -> Result<(), String> {
+    /// 准备内嵌浏览器内核的数据目录（始终放在实例根目录下），绝不写入全局环境变量。
+    pub(crate) fn prepare_webview_data_dir(&self) -> Result<PathBuf, String> {
         let webview_dir = self.instance_root()?.join("webview2");
         fs::create_dir_all(&webview_dir)
             .map_err(|e| format!("创建浏览器内核数据目录 {} 失败: {e}", webview_dir.display()))?;
-        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview_dir);
-        Ok(())
+        Ok(webview_dir)
     }
 }
 
@@ -123,8 +128,69 @@ fn is_valid_instance(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const BASE: &str = "com.fastwindow.aionce";
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct WebviewEnvGuard {
+        previous: Option<OsString>,
+    }
+
+    impl WebviewEnvGuard {
+        fn capture() -> Self {
+            Self {
+                previous: std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV),
+            }
+        }
+    }
+
+    impl Drop for WebviewEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_ENV, value),
+                None => std::env::remove_var(WEBVIEW2_USER_DATA_FOLDER_ENV),
+            }
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn collect_rs_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(&path, files);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
 
     #[test]
     fn missing_file_means_default_launch() {
@@ -157,5 +223,71 @@ mod tests {
         assert!(parse(r#"{ "devServerPort": 0 }"#).is_err());
         assert!(parse(r#"{ "unknown": 1 }"#).is_err());
         assert!(parse("not json").is_err());
+    }
+
+    #[test]
+    fn prepare_webview_data_dir_does_not_set_global_env_and_sanitize_clears_inherited_env() {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env_guard = WebviewEnvGuard::capture();
+        let temp_dir = TempDirGuard::new("ai-once-webview2-isolation-test");
+
+        let poison_dir = temp_dir.path.join("poison-webview2-env");
+        std::env::set_var(WEBVIEW2_USER_DATA_FOLDER_ENV, &poison_dir);
+        assert_eq!(
+            std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV),
+            Some(poison_dir.into_os_string())
+        );
+
+        sanitize_webview_env();
+        assert_eq!(std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV), None);
+
+        let config = LaunchConfig {
+            instance: Some("012-fix".to_string()),
+            data_dir: Some(temp_dir.path.clone()),
+        };
+        let webview_dir = config.prepare_webview_data_dir().unwrap();
+        assert_eq!(webview_dir, temp_dir.path.join("webview2"));
+        assert!(webview_dir.is_dir());
+        assert_eq!(std::env::var_os(WEBVIEW2_USER_DATA_FOLDER_ENV), None);
+    }
+
+    #[test]
+    fn production_rust_sources_never_set_webview2_user_data_folder_env() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+        assert!(!rs_files.is_empty(), "src 目录下未找到任何 .rs 文件");
+
+        for path in rs_files {
+            let content = fs::read_to_string(&path).unwrap();
+            let production = content.split("#[cfg(test)]").next().unwrap_or("");
+            let mut stripped_lines = Vec::new();
+            for (index, raw_line) in production.lines().enumerate() {
+                let code = raw_line.split("//").next().unwrap_or("");
+                stripped_lines.push(code);
+                let sets_env = code.contains("set_var")
+                    && (code.contains("WEBVIEW2_USER_DATA_FOLDER")
+                        || code.contains("WEBVIEW2_USER_DATA_FOLDER_ENV"));
+                assert!(
+                    !sets_env,
+                    "生产代码禁止调用 set_var 写入 WEBVIEW2_USER_DATA_FOLDER: {}:{}",
+                    path.display(),
+                    index + 1
+                );
+            }
+            let stripped = stripped_lines.join("\n");
+            for statement in stripped.split(';') {
+                let sets_env = statement.contains("set_var")
+                    && (statement.contains("WEBVIEW2_USER_DATA_FOLDER")
+                        || statement.contains("WEBVIEW2_USER_DATA_FOLDER_ENV"));
+                assert!(
+                    !sets_env,
+                    "生产代码禁止多行调用 set_var 写入 WEBVIEW2_USER_DATA_FOLDER: {}",
+                    path.display()
+                );
+            }
+        }
     }
 }

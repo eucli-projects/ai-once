@@ -477,6 +477,7 @@ fn write_stdout_json_line(value: serde_json::Value) {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -490,6 +491,31 @@ mod tests {
         parse_forward_timeout_ms, read_control_request, serve_control_listener,
         upstream_closed_probe, ControlRequest,
     };
+
+    #[derive(Default)]
+    struct TestSignal {
+        ready: Mutex<bool>,
+        condvar: Condvar,
+    }
+
+    impl TestSignal {
+        fn notify(&self) {
+            if let Ok(mut ready) = self.ready.lock() {
+                *ready = true;
+                self.condvar.notify_all();
+            }
+        }
+
+        fn wait_timeout(&self, timeout: Duration) -> bool {
+            let Ok(guard) = self.ready.lock() else {
+                return false;
+            };
+            self.condvar
+                .wait_timeout_while(guard, timeout, |ready| !*ready)
+                .map(|(guard, _)| *guard)
+                .unwrap_or(false)
+        }
+    }
 
     fn parse_request(raw: &[u8]) -> Result<ControlRequest, String> {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind request listener");
@@ -542,8 +568,10 @@ mod tests {
 
     #[test]
     fn upstream_disconnect_cancels_backend_connection() {
-        let (backend_addr, backend) = spawn_mock_listener(|mut stream| {
+        let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
+        let (backend_addr, backend) = spawn_mock_listener(move |mut stream| {
             let _ = read_http_request(&mut stream);
+            let _ = backend_ready_tx.send(());
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .expect("set backend read timeout");
@@ -572,7 +600,9 @@ mod tests {
             )
         });
 
-        thread::sleep(Duration::from_millis(100));
+        backend_ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("backend should receive forwarded request before upstream disconnects");
         let cancel_started = Instant::now();
         drop(upstream_client);
 
@@ -595,16 +625,21 @@ mod tests {
 
     #[test]
     fn slow_request_does_not_block_other_connections() {
+        let slow_entered = Arc::new(TestSignal::default());
+        let release_slow = Arc::new(TestSignal::default());
+        let slow_entered_for_server = slow_entered.clone();
+        let release_slow_for_server = release_slow.clone();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind control listener");
         let addr = listener
             .local_addr()
             .expect("control listener addr")
             .to_string();
         thread::spawn(move || {
-            serve_control_listener(listener, "test-control-listener", |mut stream| {
+            serve_control_listener(listener, "test-control-listener", move |mut stream| {
                 let request = read_http_request(&mut stream);
                 if request.contains("slow-action") {
-                    thread::sleep(Duration::from_millis(1000));
+                    slow_entered_for_server.notify();
+                    let _ = release_slow_for_server.wait_timeout(Duration::from_secs(2));
                 }
                 let payload = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 let _ = stream.write_all(payload.as_bytes());
@@ -625,7 +660,10 @@ mod tests {
             let _ = stream.read_to_end(&mut response);
             response
         });
-        thread::sleep(Duration::from_millis(100));
+        assert!(
+            slow_entered.wait_timeout(Duration::from_secs(2)),
+            "slow request should reach handler before sending fast request"
+        );
 
         let started = Instant::now();
         let mut fast = TcpStream::connect(&addr).expect("connect fast request");
@@ -636,6 +674,8 @@ mod tests {
         let mut response = Vec::new();
         fast.read_to_end(&mut response).expect("read fast response");
         let elapsed = started.elapsed();
+
+        release_slow.notify();
 
         assert!(
             elapsed < Duration::from_millis(300),
