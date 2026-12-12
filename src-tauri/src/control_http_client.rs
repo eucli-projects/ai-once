@@ -29,20 +29,11 @@ impl HttpControlEndpoint {
 /// - `read_timeout = None` 表示转发层不设硬编码读取上限，由下游后台作唯一权威判决；
 /// - `forward_timeout_ms` 会以 `X-FW-Timeout-Ms` 请求头透传给下游后台；
 /// - `is_cancelled` 每 `100ms` 轮询一次，一旦上游断开立即关闭下游连接。
+#[derive(Default)]
 pub(crate) struct ControlRequestOptions {
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) forward_timeout_ms: Option<u64>,
     pub(crate) is_cancelled: Option<CancelProbe>,
-}
-
-impl Default for ControlRequestOptions {
-    fn default() -> Self {
-        Self {
-            read_timeout: None,
-            forward_timeout_ms: None,
-            is_cancelled: None,
-        }
-    }
 }
 
 /// 控制请求失败的语义分类：区分上游取消、转发层超时与普通失败。
@@ -289,7 +280,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::thread;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use super::test_support::{read_http_request, spawn_mock_listener, write_json_response};
@@ -308,7 +299,8 @@ mod tests {
     fn waits_for_slow_backend_beyond_legacy_five_second_limit() {
         let (addr, backend) = spawn_mock_listener(|mut stream| {
             let request = read_http_request(&mut stream);
-            thread::sleep(Duration::from_secs(6));
+            let (_hold_tx, hold_rx) = mpsc::channel::<()>();
+            let _ = hold_rx.recv_timeout(Duration::from_secs(6));
             write_json_response(&mut stream, 200, r#"{"text":"翻译完成"}"#);
             request
         });

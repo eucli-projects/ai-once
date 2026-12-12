@@ -48,8 +48,10 @@ if (!fs.existsSync(sourceExe) || !fs.statSync(sourceExe).isFile()) {
 
 const runDir = path.join(tempDir, 'app')
 const targetExe = path.join(runDir, 'ai-once.exe')
+const poisonWebviewEnvDir = path.join(tempDir, 'poison-webview2-env')
 
 fs.rmSync(runDir, { recursive: true, force: true })
+fs.rmSync(poisonWebviewEnvDir, { recursive: true, force: true })
 fs.mkdirSync(runDir, { recursive: true })
 fs.cpSync(sourceAppDir, runDir, { recursive: true })
 
@@ -63,6 +65,7 @@ fs.writeFileSync(
 log(`源应用目录：${sourceAppDir}`)
 log(`隔离应用目录：${runDir}`)
 log(`隔离数据目录：${dataDir}`)
+log(`毒化 WebView2 环境变量（应被忽略）：${poisonWebviewEnvDir}`)
 log(`CDP 端口：${cdpPort}`)
 
 let child = null
@@ -105,6 +108,7 @@ child = spawn(targetExe, ['--fw-launched', '--fw-action', 'hide'], {
   env: {
     ...process.env,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
+    WEBVIEW2_USER_DATA_FOLDER: poisonWebviewEnvDir,
   },
   stdio: 'inherit',
   windowsHide: true,
