@@ -14,10 +14,6 @@
       "title": "打开 AI Once 设置"
     },
     {
-      "id": "ask-once",
-      "title": "一次性 AI 提问"
-    },
-    {
       "id": "new-prompt",
       "title": "新建一次性 Prompt"
     }
