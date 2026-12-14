@@ -421,3 +421,171 @@ func TestAskUsesConfiguredRequestTimeout(t *testing.T) {
 		t.Fatalf("configured timeout was not applied quickly enough: %v", time.Since(started))
 	}
 }
+
+func TestAskMidBodyCancellationWritesNoHistory(t *testing.T) {
+	t.Setenv("FW_APP_DATA_DIR", t.TempDir())
+	partialSent := make(chan struct{})
+	released := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"partial`))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(partialSent)
+		select {
+		case <-r.Context().Done():
+		case <-released:
+		}
+	}))
+	defer server.Close()
+	defer close(released)
+
+	svc, err := newService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ensureReady(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := svc.readData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.Settings.Providers[0].BaseURL = server.URL + "/v1"
+	data.Settings.Providers[0].APIKey = "key"
+	data.Spaces[0].DefaultModelByProvider[data.Settings.Providers[0].ID] = "m"
+	if _, err := svc.saveData(data); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.askConcurrent(ctx, AskRequest{SpaceID: data.Spaces[0].ID, Input: "cancel mid-body"})
+		errCh <- err
+	}()
+	select {
+	case <-partialSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected partial response to be flushed")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected mid-body cancelled ask to return promptly")
+	}
+	doc, err := svc.readHistoryRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Items) != 0 {
+		t.Fatalf("expected zero history after mid-body cancel, got %#v", doc.Items)
+	}
+}
+
+func TestAskConcurrentPreservesNormalModelSwitchAndBlocksStaleOverwrite(t *testing.T) {
+	t.Setenv("FW_APP_DATA_DIR", t.TempDir())
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		model, _ := payload["model"].(string)
+		if model == "model-slow-x" {
+			close(slowStarted)
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok-` + model + `"}}]}`))
+	}))
+	defer server.Close()
+
+	svc, err := newService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ensureReady(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := svc.readData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := data.Settings.Providers[0].ID
+	sid := data.Spaces[0].ID
+	data.Settings.Providers[0].BaseURL = server.URL + "/v1"
+	data.Settings.Providers[0].APIKey = "key"
+	data.Spaces[0].DefaultModelByProvider[pid] = "model-a"
+	if _, err := svc.saveData(data); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 正常业务语义：在工作台用新模型 model-switched 发起提问，无并发修改时应记住为空间默认模型。
+	if _, err := svc.askConcurrent(context.Background(), AskRequest{SpaceID: sid, ProviderID: pid, Model: "model-switched", Input: "normal switch"}); err != nil {
+		t.Fatal(err)
+	}
+	afterNormal, err := svc.readData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterNormal.Spaces[0].DefaultModelByProvider[pid]; got != "model-switched" {
+		t.Fatalf("normal workbench model switch not persisted: got %q", got)
+	}
+
+	// 2. 并发保护：慢请求使用 model-slow-x 期间，用户把默认模型改为 model-b 并保存，旧请求完成后不得覆盖 model-b。
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := svc.askConcurrent(context.Background(), AskRequest{SpaceID: sid, ProviderID: pid, Model: "model-slow-x", Input: "slow"})
+		slowDone <- err
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow request did not start")
+	}
+
+	svc.mu.Lock()
+	cur, err := svc.readData()
+	if err != nil {
+		svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	cur.Spaces[0].DefaultModelByProvider[pid] = "model-b"
+	if _, err := svc.saveData(cur); err != nil {
+		svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	svc.mu.Unlock()
+
+	close(releaseSlow)
+	select {
+	case err := <-slowDone:
+		if err != nil {
+			t.Fatalf("slow request failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow request did not finish")
+	}
+
+	afterConcurrent, err := svc.readData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterConcurrent.Spaces[0].DefaultModelByProvider[pid]; got != "model-b" {
+		t.Fatalf("stale concurrent workbench ask overwrote updated default model: got %q, want model-b", got)
+	}
+}

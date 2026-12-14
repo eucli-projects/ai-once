@@ -19,6 +19,52 @@ type httpDoer interface {
 
 var httpClient httpDoer = &http.Client{}
 
+var (
+	errSpaceNotFound      = errors.New("空间不存在")
+	errTemplateNotFound   = errors.New("模板不存在")
+	errProviderNotReady   = errors.New("供应商未就绪")
+	errModelNotConfigured = errors.New("未配置模型")
+	errCallerTimeout      = errors.New("调用方超时")
+	errModelTimeout       = errors.New("模型请求超时")
+	errUpstreamFailed     = errors.New("上游模型请求失败")
+)
+
+type domainError struct {
+	sentinel error
+	message  string
+}
+
+func (e *domainError) Error() string { return e.message }
+func (e *domainError) Unwrap() error { return e.sentinel }
+
+func wrapDomainError(sentinel error, message string) error {
+	return &domainError{sentinel: sentinel, message: message}
+}
+
+type preparedAsk struct {
+	provider            Provider
+	providerID          string
+	spaceID             string
+	spaceName           string
+	templateID          string
+	templateName        string
+	model               string
+	initialDefaultModel string
+	initialDataRevision uint64
+	persistDefaultModel bool
+	input               string
+	images              []DraftImage
+	payload             map[string]any
+	timeouts            TimeoutSettings
+}
+
+type askOutcome struct {
+	entry           HistoryEntry
+	spaceName       string
+	templateName    string
+	historyRecorded bool
+}
+
 func (s *service) refreshModels(ctx context.Context, providerID string) (AppData, error) {
 	data, err := s.readData()
 	if err != nil {
@@ -42,16 +88,19 @@ func (s *service) refreshModels(ctx context.Context, providerID string) (AppData
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(p.APIKey))
 	res, err := httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return data, context.Canceled
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return data, fmt.Errorf("模型服务请求超时（%d 秒）", int(timeout/time.Second))
-		}
-		return data, err
+		return data, classifyModelListFailure(ctx, reqCtx, err, timeout)
 	}
 	defer func() { _ = res.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	body, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+	if readErr != nil {
+		return data, classifyModelListFailure(ctx, reqCtx, readErr, timeout)
+	}
+	if err := ctx.Err(); err != nil {
+		return data, classifyModelListFailure(ctx, reqCtx, err, timeout)
+	}
+	if err := reqCtx.Err(); err != nil {
+		return data, classifyModelListFailure(ctx, reqCtx, err, timeout)
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return data, fmt.Errorf("models HTTP %d: %s", res.StatusCode, string(body))
 	}
@@ -96,59 +145,206 @@ func (s *service) ask(ctx context.Context, req AskRequest) (HistoryEntry, error)
 	if err != nil {
 		return HistoryEntry{}, err
 	}
+	prepared, err := prepareAskFromData(data, req, false, true, s.dataRevision)
+	if err != nil {
+		return HistoryEntry{}, err
+	}
+	out, callErr := callChatCompletion(ctx, prepared.provider, prepared.payload, prepared.timeouts)
+	if errors.Is(callErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return HistoryEntry{}, context.Canceled
+	}
+	outcome, err := s.commitAskLocked(prepared, out, callErr)
+	return outcome.entry, err
+}
+
+func (s *service) askConcurrent(ctx context.Context, req AskRequest) (HistoryEntry, error) {
+	outcome, err := s.runAskConcurrent(ctx, req, false, true)
+	return outcome.entry, err
+}
+
+func (s *service) askStrictConcurrent(ctx context.Context, spaceID, templateID, input string) (askOutcome, error) {
+	return s.runAskConcurrent(ctx, AskRequest{
+		SpaceID:    spaceID,
+		TemplateID: templateID,
+		Input:      input,
+	}, true, false)
+}
+
+func (s *service) runAskConcurrent(
+	ctx context.Context,
+	req AskRequest,
+	strictSelection bool,
+	persistDefaultModel bool,
+) (askOutcome, error) {
+	prepared, err := s.prepareAskWithLock(req, strictSelection, persistDefaultModel)
+	if err != nil {
+		return askOutcome{}, err
+	}
+	out, callErr := callChatCompletion(ctx, prepared.provider, prepared.payload, prepared.timeouts)
+	if errors.Is(callErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return askOutcome{}, context.Canceled
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return askOutcome{}, context.Canceled
+	}
+	return s.commitAskLocked(prepared, out, callErr)
+}
+
+func (s *service) prepareAskWithLock(
+	req AskRequest,
+	strictSelection bool,
+	persistDefaultModel bool,
+) (preparedAsk, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureReady(); err != nil {
+		return preparedAsk{}, err
+	}
+	data, err := s.readData()
+	if err != nil {
+		return preparedAsk{}, err
+	}
+	return prepareAskFromData(data, req, strictSelection, persistDefaultModel, s.dataRevision)
+}
+
+func prepareAskFromData(
+	data AppData,
+	req AskRequest,
+	strictSelection bool,
+	persistDefaultModel bool,
+	dataRevision uint64,
+) (preparedAsk, error) {
 	providerID := firstNonEmpty(req.ProviderID, data.Settings.ActiveProviderID)
 	pi := providerIndex(data, providerID)
 	if pi < 0 {
-		return HistoryEntry{}, errors.New("供应商不存在")
+		return preparedAsk{}, wrapDomainError(errProviderNotReady, "供应商不存在")
 	}
-	space, si := findSpace(data, req.SpaceID)
-	if si < 0 {
-		return HistoryEntry{}, errors.New("空间不存在")
+	space, err := resolveAskSpace(data, req.SpaceID, strictSelection)
+	if err != nil {
+		return preparedAsk{}, err
 	}
-	tpl := findTemplate(space, firstNonEmpty(req.TemplateID, space.ActiveTemplateID))
-	if tpl.ID == "" {
-		return HistoryEntry{}, errors.New("模板不存在")
+	tpl, err := resolveAskTemplate(space, req.TemplateID, strictSelection)
+	if err != nil {
+		return preparedAsk{}, err
 	}
-	model := strings.TrimSpace(req.Model)
+	initialDefaultModel := strings.TrimSpace(space.DefaultModelByProvider[providerID])
+	model := firstNonEmpty(req.Model, initialDefaultModel)
 	if model == "" {
-		model = strings.TrimSpace(space.DefaultModelByProvider[providerID])
-	}
-	if model == "" {
-		return HistoryEntry{}, errors.New("请选择/填写模型")
+		return preparedAsk{}, wrapDomainError(errModelNotConfigured, "请选择/填写模型")
 	}
 	input := strings.TrimSpace(req.Input)
 	if input == "" && len(req.Images) == 0 {
-		return HistoryEntry{}, errors.New("输入不能为空")
+		return preparedAsk{}, errors.New("输入不能为空")
 	}
 	if err := validateImages(req.Images, data.Settings.ImageMaxCount, data.Settings.ImageMaxMB); err != nil {
-		return HistoryEntry{}, err
+		return preparedAsk{}, err
 	}
 	p := data.Settings.Providers[pi]
 	if err := requireProvider(p, true); err != nil {
-		return HistoryEntry{}, err
+		return preparedAsk{}, wrapDomainError(errProviderNotReady, err.Error())
 	}
 	messages := buildMessages(tpl.SystemPrompt, input, req.Images)
 	payload := map[string]any{"model": model, "messages": messages, "temperature": 0.2, "stream": false}
-	out, callErr := callChatCompletion(ctx, p, payload, data.Settings.Timeouts)
-	if errors.Is(callErr, context.Canceled) {
-		return HistoryEntry{}, callErr
+	return preparedAsk{
+		provider:            p,
+		providerID:          providerID,
+		spaceID:             space.ID,
+		spaceName:           space.Name,
+		templateID:          tpl.ID,
+		templateName:        tpl.Name,
+		model:               model,
+		initialDefaultModel: initialDefaultModel,
+		initialDataRevision: dataRevision,
+		persistDefaultModel: persistDefaultModel,
+		input:               input,
+		images:              req.Images,
+		payload:             payload,
+		timeouts:            data.Settings.Timeouts,
+	}, nil
+}
+
+func resolveAskSpace(data AppData, spaceID string, strictSelection bool) (Space, error) {
+	if strictSelection {
+		space, si := findSpaceExact(data, spaceID)
+		if si < 0 {
+			return Space{}, wrapDomainError(errSpaceNotFound, fmt.Sprintf("工作空间不存在: %s", spaceID))
+		}
+		return space, nil
 	}
-	entry := HistoryEntry{ID: newID("hist"), SpaceID: space.ID, TemplateID: tpl.ID, ProviderID: providerID, Model: model, Input: input, Output: out, Images: []ImageMeta{}, CreatedAt: time.Now().Format(time.RFC3339)}
+	space, si := findSpace(data, spaceID)
+	if si < 0 {
+		return Space{}, wrapDomainError(errSpaceNotFound, "空间不存在")
+	}
+	return space, nil
+}
+
+func resolveAskTemplate(space Space, templateID string, strictSelection bool) (Template, error) {
+	if strictSelection {
+		tpl := findTemplateExact(space, templateID)
+		if tpl.ID == "" {
+			return Template{}, wrapDomainError(errTemplateNotFound, fmt.Sprintf("工作空间「%s」下不存在模板 %s", space.Name, templateID))
+		}
+		return tpl, nil
+	}
+	tpl := findTemplate(space, firstNonEmpty(templateID, space.ActiveTemplateID))
+	if tpl.ID == "" {
+		return Template{}, wrapDomainError(errTemplateNotFound, "模板不存在")
+	}
+	return tpl, nil
+}
+
+func (s *service) commitAskLocked(prepared preparedAsk, out string, callErr error) (askOutcome, error) {
+	entry := HistoryEntry{
+		ID:         newID("hist"),
+		SpaceID:    prepared.spaceID,
+		TemplateID: prepared.templateID,
+		ProviderID: prepared.providerID,
+		Model:      prepared.model,
+		Input:      prepared.input,
+		Output:     out,
+		Images:     []ImageMeta{},
+		CreatedAt:  time.Now().Format(time.RFC3339),
+	}
 	if callErr != nil {
 		entry.Error = callErr.Error()
 	}
-	data.Spaces[si].DefaultModelByProvider[providerID] = model
-	data.Spaces[si].UpdatedAt = time.Now().UnixMilli()
-	if err := s.writeData(data); err != nil {
-		return entry, err
+	data, err := s.readData()
+	if err != nil {
+		return askOutcome{entry: entry, spaceName: prepared.spaceName, templateName: prepared.templateName}, err
 	}
-	if err := s.recordHistory(data, &entry, req.Images); err != nil {
-		return entry, err
+	space, si := findSpaceExact(data, prepared.spaceID)
+	historyRecorded := false
+	if si >= 0 {
+		currentDefault := strings.TrimSpace(data.Spaces[si].DefaultModelByProvider[prepared.providerID])
+		shouldPersistDefault := prepared.persistDefaultModel &&
+			prepared.model != prepared.initialDefaultModel &&
+			s.dataRevision == prepared.initialDataRevision &&
+			currentDefault == prepared.initialDefaultModel
+		if shouldPersistDefault {
+			data.Spaces[si].DefaultModelByProvider[prepared.providerID] = prepared.model
+			data.Spaces[si].UpdatedAt = time.Now().UnixMilli()
+			if err := s.writeData(data); err != nil {
+				return askOutcome{entry: entry, spaceName: prepared.spaceName, templateName: prepared.templateName}, err
+			}
+			s.dataRevision++
+		}
+		historyRecorded = effectiveHistory(space, data.Settings.History).Enabled
+		if err := s.recordHistory(data, &entry, prepared.images); err != nil {
+			return askOutcome{entry: entry, spaceName: prepared.spaceName, templateName: prepared.templateName}, err
+		}
+	}
+	outcome := askOutcome{
+		entry:           entry,
+		spaceName:       prepared.spaceName,
+		templateName:    prepared.templateName,
+		historyRecorded: historyRecorded,
 	}
 	if callErr != nil {
-		return entry, callErr
+		return outcome, callErr
 	}
-	return entry, nil
+	return outcome, nil
 }
 
 func buildMessages(systemPrompt, input string, images []DraftImage) []map[string]any {
@@ -169,11 +365,37 @@ func buildMessages(systemPrompt, input string, images []DraftImage) []map[string
 	return append(messages, map[string]any{"role": "user", "content": parts})
 }
 
+func classifyHTTPFailure(parentCtx, reqCtx context.Context, err error, timeout time.Duration) error {
+	if errors.Is(err, context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		if errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+			return wrapDomainError(errCallerTimeout, "动作执行超出调用方超时上限")
+		}
+		return wrapDomainError(errModelTimeout, fmt.Sprintf("AI 请求超时（%d 秒）", int(timeout/time.Second)))
+	}
+	return wrapDomainError(errUpstreamFailed, err.Error())
+}
+
+func classifyModelListFailure(parentCtx, reqCtx context.Context, err error, timeout time.Duration) error {
+	if errors.Is(err, context.Canceled) || errors.Is(parentCtx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("模型服务请求超时（%d 秒）", int(timeout/time.Second))
+	}
+	return err
+}
+
 func callChatCompletion(ctx context.Context, p Provider, payload map[string]any, timeoutSettings TimeoutSettings) (string, error) {
 	b, _ := json.Marshal(payload)
 	timeout := modelRequestTimeout(timeoutSettings)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return "", classifyHTTPFailure(ctx, reqCtx, err, timeout)
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, trimSlash(p.BaseURL)+"/chat/completions", bytes.NewReader(b))
 	if err != nil {
 		return "", err
@@ -182,27 +404,34 @@ func callChatCompletion(ctx context.Context, p Provider, payload map[string]any,
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(p.APIKey))
 	res, err := httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return "", context.Canceled
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			if ctx.Err() == context.DeadlineExceeded {
-				return "", errors.New("能力调用超出上游超时预算")
-			}
-			return "", fmt.Errorf("AI 请求超时（%d 秒）", int(timeout/time.Second))
-		}
-		return "", err
+		return "", classifyHTTPFailure(ctx, reqCtx, err, timeout)
 	}
 	defer func() { _ = res.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	var raw map[string]any
-	_ = json.Unmarshal(body, &raw)
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return "", fmt.Errorf("AI HTTP %d: %s", res.StatusCode, errorFromBody(raw, body))
+	body, readErr := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if readErr != nil {
+		return "", classifyHTTPFailure(ctx, reqCtx, readErr, timeout)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", classifyHTTPFailure(ctx, reqCtx, err, timeout)
+	}
+	if err := reqCtx.Err(); err != nil {
+		return "", classifyHTTPFailure(ctx, reqCtx, err, timeout)
+	}
+	var raw map[string]any
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		_ = json.Unmarshal(body, &raw)
+		return "", wrapDomainError(errUpstreamFailed, fmt.Sprintf("AI HTTP %d: %s", res.StatusCode, errorFromBody(raw, body)))
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return "", wrapDomainError(errUpstreamFailed, fmt.Sprintf("AI 响应不是有效 JSON: %v", err))
+	}
+	return extractChatCompletionText(raw)
+}
+
+func extractChatCompletionText(raw map[string]any) (string, error) {
 	choices, _ := raw["choices"].([]any)
 	if len(choices) == 0 {
-		return "", errors.New("响应为空（choices 不存在）")
+		return "", wrapDomainError(errUpstreamFailed, "响应为空（choices 不存在）")
 	}
 	choice, _ := choices[0].(map[string]any)
 	if msg, _ := choice["message"].(map[string]any); msg != nil {
@@ -213,7 +442,7 @@ func callChatCompletion(ctx context.Context, p Provider, payload map[string]any,
 	if text, _ := choice["text"].(string); text != "" {
 		return text, nil
 	}
-	return "", errors.New("响应为空（choices[0].message.content 不存在）")
+	return "", wrapDomainError(errUpstreamFailed, "响应为空（choices[0].message.content 不存在）")
 }
 
 func validateImages(images []DraftImage, maxCount int, maxMB float64) error {
@@ -269,22 +498,43 @@ func providerIndex(data AppData, id string) int {
 	}
 	return -1
 }
-func findSpace(data AppData, id string) (Space, int) {
+func findSpaceExact(data AppData, id string) (Space, int) {
+	if id == "" {
+		return Space{}, -1
+	}
 	for i, s := range data.Spaces {
 		if s.ID == id {
 			return s, i
 		}
+	}
+	return Space{}, -1
+}
+
+func findSpace(data AppData, id string) (Space, int) {
+	if s, i := findSpaceExact(data, id); i >= 0 {
+		return s, i
 	}
 	if len(data.Spaces) > 0 && id == "" {
 		return data.Spaces[0], 0
 	}
 	return Space{}, -1
 }
-func findTemplate(space Space, id string) Template {
+
+func findTemplateExact(space Space, id string) Template {
+	if id == "" {
+		return Template{}
+	}
 	for _, t := range space.Templates {
 		if t.ID == id {
 			return t
 		}
+	}
+	return Template{}
+}
+
+func findTemplate(space Space, id string) Template {
+	if t := findTemplateExact(space, id); t.ID != "" {
+		return t
 	}
 	if len(space.Templates) > 0 && id == "" {
 		return space.Templates[0]

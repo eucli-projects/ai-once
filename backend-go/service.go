@@ -31,8 +31,9 @@ const (
 )
 
 type service struct {
-	dataDir string
-	mu      sync.Mutex
+	dataDir      string
+	mu           sync.Mutex
+	dataRevision uint64
 }
 
 func newService() (*service, error) {
@@ -236,6 +237,7 @@ func (s *service) saveData(data AppData) (AppData, error) {
 	if err := s.writeData(data); err != nil {
 		return data, err
 	}
+	s.dataRevision++
 	return data, s.retainHistoryForData(data)
 }
 
