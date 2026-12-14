@@ -33,6 +33,6 @@ eucli-run run ai-once testdata-list   # 查看测试数据生成器的预设与�
 - [长期验证原子](../.dev-tools/general-verification-tools/README.md)：原子清单与 `verify-*` 封装关系
 - [测试数据生成器](../.dev-tools/eucli-testdata/README.md)：预设、主题与生成器 CLI
 
-<!-- edm-dep: package.json @ 7c801722677a -->
-<!-- edm-dep: fw-app.json @ 85360fdc6a57 -->
+<!-- edm-dep: package.json @ 0beebcd10bfc -->
+<!-- edm-dep: fw-app.json @ 7433f2dcdca7 -->
 <!-- edm-dep: eucli-run.json @ 918583fab61f -->
