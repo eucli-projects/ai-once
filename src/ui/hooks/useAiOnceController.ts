@@ -271,10 +271,6 @@ export function useAiOnceController(): AiOnceController {
       else patchState({ dialog: 'settings' })
       return
     }
-    if (command === 'ask-once') {
-      patchState({ view: 'workbench', spacesSortMode: false })
-      return
-    }
     if (command === 'new-prompt') {
       clearWorkbench()
       patchState({ view: 'workbench', spacesSortMode: false })

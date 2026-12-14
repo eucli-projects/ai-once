@@ -1,20 +1,21 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
+use tauri::Manager;
 
-use crate::backend_control_client::{
-    handle_capability_action, is_capability_action, CapabilityForwardOptions,
-};
-use crate::control_http_client::{CancelProbe, ControlRequestError};
+use crate::backend_sidecar::BackendState;
 use crate::fw_window::{apply_control_action, FwWindowState};
 
 pub(crate) const AI_ONCE_APP_ID: &str = "ai-once";
+const FW_CONTROL_SERVER_ID: &str = "fw-control";
+const TEXT_SELECTION_PROTOCOL: &str = "text-selection.actions";
+const TEXT_SELECTION_VERSION: &str = "1.0.0";
 
-/// 每条接入连接独立线程名，避免长耗时能力调用阻塞其他控制动作。
+/// 每条接入连接独立线程名，避免单个控制连接异常拖慢后续控制指令。
 const CONTROL_CONNECTION_THREAD_NAME: &str = "ai-once-control-conn";
 
 #[derive(Clone, Serialize)]
@@ -22,20 +23,6 @@ const CONTROL_CONNECTION_THREAD_NAME: &str = "ai-once-control-conn";
 pub(crate) struct AppCommandDescriptor {
     pub(crate) id: &'static str,
     pub(crate) title: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) config_fields: Option<&'static [AppCommandConfigField]>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AppCommandConfigField {
-    pub(crate) id: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) option_source: &'static str,
 }
 
 #[derive(Clone, Serialize)]
@@ -58,7 +45,6 @@ struct ControlRequest {
     method: String,
     path: String,
     token: String,
-    timeout_ms: Option<u64>,
     body: Vec<u8>,
 }
 
@@ -67,50 +53,12 @@ pub(crate) fn available_commands() -> Vec<AppCommandDescriptor> {
         AppCommandDescriptor {
             id: "open-settings",
             title: "打开 AI Once 设置",
-            kind: Some("hostShortcut"),
-            description: None,
-            config_fields: None,
-        },
-        AppCommandDescriptor {
-            id: "ask-once",
-            title: "一次性 AI 提问",
-            kind: Some("capability"),
-            description: Some("接受一段文字并返回 AI 回复。"),
-            config_fields: Some(&[
-                AppCommandConfigField {
-                    id: "spaceId",
-                    label: "工作空间",
-                    option_source: "list-spaces",
-                },
-                AppCommandConfigField {
-                    id: "templateId",
-                    label: "提示词模板",
-                    option_source: "list-templates",
-                },
-            ]),
         },
         AppCommandDescriptor {
             id: "new-prompt",
             title: "新建一次性 Prompt",
-            kind: Some("hostShortcut"),
-            description: None,
-            config_fields: None,
         },
     ]
-}
-
-fn available_host_shortcuts() -> Vec<AppCommandDescriptor> {
-    available_commands()
-        .into_iter()
-        .filter(|command| command.kind == Some("hostShortcut"))
-        .collect()
-}
-
-fn available_capabilities() -> Vec<AppCommandDescriptor> {
-    available_commands()
-        .into_iter()
-        .filter(|command| command.kind == Some("capability"))
-        .collect()
 }
 
 pub(crate) fn random_token(prefix: &str) -> String {
@@ -131,7 +79,7 @@ fn hex_token(bytes: &[u8]) -> String {
 
 pub(crate) fn start_control_server(
     app: tauri::AppHandle,
-    window_state: std::sync::Arc<FwWindowState>,
+    window_state: Arc<FwWindowState>,
     config: ControlServerConfig,
 ) -> Result<ControlEndpoint, String> {
     let listener =
@@ -183,7 +131,6 @@ pub(crate) fn start_control_server(
     Ok(endpoint)
 }
 
-/// 接入循环：每条连接派生独立线程，任何耗时的能力调用都不会阻塞后续控制请求。
 fn serve_control_listener<F>(listener: TcpListener, server_name: &'static str, on_connection: F)
 where
     F: Fn(TcpStream) + Clone + Send + 'static,
@@ -260,21 +207,6 @@ fn handle_control_connection(
         .unwrap_or("show");
     let command = value.get("command").and_then(|v| v.as_str());
 
-    if action == "describeCapabilities" {
-        write_control_response(
-            &mut stream,
-            200,
-            serde_json::json!({
-                "ok": true,
-                "appId": app_id,
-                "serverId": server_id,
-                "protocolVersion": 1,
-                "capabilities": available_capabilities()
-            }),
-        );
-        return;
-    }
-
     if action == "describeHostShortcuts" {
         write_control_response(
             &mut stream,
@@ -284,45 +216,19 @@ fn handle_control_connection(
                 "appId": app_id,
                 "serverId": server_id,
                 "protocolVersion": 1,
-                "hostShortcuts": available_host_shortcuts()
+                "hostShortcuts": available_commands()
             }),
         );
         return;
     }
 
-    if is_capability_action(action) {
-        let is_cancelled = match upstream_closed_probe(&stream) {
-            Ok(probe) => Some(probe),
-            Err(error) => {
-                write_control_response(
-                    &mut stream,
-                    500,
-                    serde_json::json!({ "ok": false, "error": error }),
-                );
-                return;
-            }
-        };
-        let forward = CapabilityForwardOptions {
-            timeout_ms: request.timeout_ms,
-            is_cancelled,
-        };
-        let result = handle_capability_action(app, action, &value, &forward);
-        // 探测用的克隆句柄共享底层 socket，写回响应前恢复阻塞模式。
-        let _ = stream.set_nonblocking(false);
-        match result {
-            Ok(response) => write_control_response(&mut stream, 200, response),
-            Err(ControlRequestError::Cancelled) => {}
-            Err(ControlRequestError::Timeout(error)) => write_control_response(
-                &mut stream,
-                504,
-                serde_json::json!({ "ok": false, "error": error }),
-            ),
-            Err(ControlRequestError::Failed(error)) => write_control_response(
-                &mut stream,
-                400,
-                serde_json::json!({ "ok": false, "error": error }),
-            ),
-        }
+    if action == "getServiceConnection" {
+        let backend_state = app.state::<Arc<BackendState>>().inner();
+        let (status, body) =
+            resolve_service_connection_reply(server_id, &value, |protocol, version| {
+                backend_state.service_connection(protocol, version)
+            });
+        write_control_response(&mut stream, status, body);
         return;
     }
 
@@ -345,23 +251,71 @@ fn handle_control_connection(
     }
 }
 
-/// 构造上游断连探测器：克隆上游 socket 并置为非阻塞，`peek` 读到 EOF 即判定断开。
-fn upstream_closed_probe(stream: &TcpStream) -> Result<CancelProbe, String> {
-    let probe_stream = stream
-        .try_clone()
-        .map_err(|e| format!("复制上游连接失败: {e}"))?;
-    probe_stream
-        .set_nonblocking(true)
-        .map_err(|e| format!("设置上游断连探测失败: {e}"))?;
-    Ok(Arc::new(move || {
-        let mut buffer = [0u8; 1];
-        match probe_stream.peek(&mut buffer) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
-            Err(_) => true,
+fn resolve_service_connection_reply(
+    server_id: &str,
+    payload: &serde_json::Value,
+    lookup: impl FnOnce(&str, &str) -> Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    if server_id != FW_CONTROL_SERVER_ID {
+        return (
+            403,
+            serde_json::json!({
+                "error": {
+                    "code": "FW_APP_SERVICE_UNAVAILABLE",
+                    "message": "仅宿主控制通道允许获取业务服务连接信息"
+                }
+            }),
+        );
+    }
+
+    let protocol = payload
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let version = payload
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let (Some(protocol), Some(version)) = (protocol, version) else {
+        return (
+            502,
+            serde_json::json!({
+                "error": {
+                    "code": "FW_APP_CONNECTION_INFO_FAILED",
+                    "message": "getServiceConnection 缺少有效的 protocol 或 version 字段"
+                }
+            }),
+        );
+    };
+
+    if protocol != TEXT_SELECTION_PROTOCOL || version != TEXT_SELECTION_VERSION {
+        return (
+            503,
+            serde_json::json!({
+                "error": {
+                    "code": "FW_APP_SERVICE_UNAVAILABLE",
+                    "message": format!("AI Once 未提供服务 {protocol}@{version}")
+                }
+            }),
+        );
+    }
+
+    match lookup(protocol, version) {
+        Some(connection) if connection.is_object() => {
+            (200, serde_json::json!({ "connection": connection }))
         }
-    }))
+        _ => (
+            503,
+            serde_json::json!({
+                "error": {
+                    "code": "FW_APP_SERVICE_NOT_READY",
+                    "message": "AI Once 后台服务尚未就绪"
+                }
+            }),
+        ),
+    }
 }
 
 fn read_control_request(stream: &mut TcpStream) -> Result<ControlRequest, String> {
@@ -394,7 +348,6 @@ fn read_control_request(stream: &mut TcpStream) -> Result<ControlRequest, String
 
     let mut content_length = 0usize;
     let mut token = String::new();
-    let mut timeout_ms = None;
     for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -406,9 +359,6 @@ fn read_control_request(stream: &mut TcpStream) -> Result<ControlRequest, String
         }
         if key.eq_ignore_ascii_case("x-fw-control-token") {
             token = value.to_string();
-        }
-        if key.eq_ignore_ascii_case("x-fw-timeout-ms") {
-            timeout_ms = Some(parse_forward_timeout_ms(value)?);
         }
     }
 
@@ -428,16 +378,8 @@ fn read_control_request(stream: &mut TcpStream) -> Result<ControlRequest, String
         method,
         path,
         token,
-        timeout_ms,
         body,
     })
-}
-
-fn parse_forward_timeout_ms(value: &str) -> Result<u64, String> {
-    match value.parse::<u64>() {
-        Ok(ms) if ms > 0 => Ok(ms),
-        _ => Err("X-FW-Timeout-Ms 必须是正整数毫秒".to_string()),
-    }
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -452,14 +394,16 @@ fn write_control_response(stream: &mut TcpStream, status: u16, body: serde_json:
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        504 => "Gateway Timeout",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let payload = body.to_string();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len(),
     );
     let _ = stream.write_all(head.as_bytes());
@@ -477,20 +421,11 @@ fn write_stdout_json_line(value: serde_json::Value) {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::control_http_client::test_support::{read_http_request, spawn_mock_listener};
-    use crate::control_http_client::{
-        post_json_control_request_with_options, ControlRequestError, ControlRequestOptions,
-        HttpControlEndpoint,
-    };
-
-    use super::{
-        parse_forward_timeout_ms, read_control_request, serve_control_listener,
-        upstream_closed_probe, ControlRequest,
-    };
+    use super::*;
 
     #[derive(Default)]
     struct TestSignal {
@@ -517,110 +452,97 @@ mod tests {
         }
     }
 
-    fn parse_request(raw: &[u8]) -> Result<ControlRequest, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind request listener");
-        let addr = listener.local_addr().expect("request listener addr");
-        let mut client = TcpStream::connect(addr).expect("connect request listener");
-        client.write_all(raw).expect("write raw request");
-        let (mut server, _) = listener.accept().expect("accept raw request");
-        read_control_request(&mut server)
+    #[test]
+    fn available_commands_contains_only_host_shortcuts() {
+        let ids: Vec<&str> = available_commands().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["open-settings", "new-prompt"]);
     }
 
     #[test]
-    fn parses_forward_timeout_header_case_insensitively() {
-        let request = parse_request(
-            b"POST /control HTTP/1.1\r\nHost: test\r\nx-fw-timeout-ms: 2500\r\nContent-Length: 0\r\n\r\n",
-        )
-        .expect("valid timeout header should parse");
-        assert_eq!(request.timeout_ms, Some(2500));
+    fn get_service_connection_returns_connection_when_ready() {
+        let expected = serde_json::json!({
+            "transport": "http",
+            "baseUrl": "http://127.0.0.1:41234/fw-services/text-selection.actions/1.0.0",
+            "auth": { "type": "bearer", "token": "svc-token" }
+        });
+        let (status, body) = resolve_service_connection_reply(
+            FW_CONTROL_SERVER_ID,
+            &serde_json::json!({
+                "action": "getServiceConnection",
+                "protocol": "text-selection.actions",
+                "version": "1.0.0"
+            }),
+            |protocol, version| {
+                assert_eq!(protocol, "text-selection.actions");
+                assert_eq!(version, "1.0.0");
+                Some(expected.clone())
+            },
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["connection"], expected);
+        assert!(body.get("error").is_none());
     }
 
     #[test]
-    fn rejects_non_positive_or_invalid_forward_timeout_header() {
-        for raw in [
-            &b"POST /control HTTP/1.1\r\nX-FW-Timeout-Ms: 0\r\nContent-Length: 0\r\n\r\n"[..],
-            &b"POST /control HTTP/1.1\r\nX-FW-Timeout-Ms: abc\r\nContent-Length: 0\r\n\r\n"[..],
-            &b"POST /control HTTP/1.1\r\nX-FW-Timeout-Ms: -5\r\nContent-Length: 0\r\n\r\n"[..],
+    fn get_service_connection_returns_fw_app_not_ready_when_backend_starting() {
+        let (status, body) = resolve_service_connection_reply(
+            FW_CONTROL_SERVER_ID,
+            &serde_json::json!({
+                "action": "getServiceConnection",
+                "protocol": "text-selection.actions",
+                "version": "1.0.0"
+            }),
+            |_, _| None,
+        );
+        assert_eq!(status, 503);
+        assert_eq!(body["error"]["code"], "FW_APP_SERVICE_NOT_READY");
+        assert!(body.get("connection").is_none());
+    }
+
+    #[test]
+    fn get_service_connection_rejects_unsupported_protocol_or_version() {
+        for (protocol, version) in [
+            ("text-selection.actions", "2.0.0"),
+            ("filesystem.search", "1.0.0"),
         ] {
-            let error = parse_request(raw).expect_err("invalid timeout header should be rejected");
-            assert_eq!(error, "X-FW-Timeout-Ms 必须是正整数毫秒");
+            let (status, body) = resolve_service_connection_reply(
+                FW_CONTROL_SERVER_ID,
+                &serde_json::json!({
+                    "action": "getServiceConnection",
+                    "protocol": protocol,
+                    "version": version
+                }),
+                |_, _| unreachable!("不支持的协议或版本不应触发后台查询"),
+            );
+            assert_eq!(status, 503);
+            assert_eq!(body["error"]["code"], "FW_APP_SERVICE_UNAVAILABLE");
         }
     }
 
     #[test]
-    fn omits_forward_timeout_when_header_is_absent() {
-        let request = parse_request(b"POST /control HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-            .expect("request without timeout header should parse");
-        assert_eq!(request.timeout_ms, None);
+    fn get_service_connection_rejects_single_instance_server() {
+        let (status, body) = resolve_service_connection_reply(
+            "single-instance",
+            &serde_json::json!({
+                "action": "getServiceConnection",
+                "protocol": "text-selection.actions",
+                "version": "1.0.0"
+            }),
+            |_, _| unreachable!("单实例控制服不得提供业务连接"),
+        );
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "FW_APP_SERVICE_UNAVAILABLE");
     }
 
     #[test]
-    fn rejects_zero_directly_in_parser() {
-        assert_eq!(
-            parse_forward_timeout_ms("0").expect_err("zero must be rejected"),
-            "X-FW-Timeout-Ms 必须是正整数毫秒"
+    fn get_service_connection_rejects_missing_protocol_fields() {
+        let (status, body) = resolve_service_connection_reply(
+            FW_CONTROL_SERVER_ID,
+            &serde_json::json!({ "action": "getServiceConnection" }),
+            |_, _| unreachable!("缺少字段不应触发后台查询"),
         );
-        assert_eq!(
-            parse_forward_timeout_ms("120").expect("positive value"),
-            120
-        );
-    }
-
-    #[test]
-    fn upstream_disconnect_cancels_backend_connection() {
-        let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
-        let (backend_addr, backend) = spawn_mock_listener(move |mut stream| {
-            let _ = read_http_request(&mut stream);
-            let _ = backend_ready_tx.send(());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set backend read timeout");
-            let mut probe = [0u8; 1];
-            matches!(stream.read(&mut probe), Ok(0))
-        });
-
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream listener");
-        let upstream_addr = upstream_listener
-            .local_addr()
-            .expect("upstream listener addr");
-        let upstream_client = TcpStream::connect(upstream_addr).expect("connect upstream");
-        let (upstream_server, _) = upstream_listener.accept().expect("accept upstream");
-        let is_cancelled = upstream_closed_probe(&upstream_server).expect("build cancel probe");
-
-        let forward = thread::spawn(move || {
-            post_json_control_request_with_options(
-                &HttpControlEndpoint::new(&backend_addr, "test-token"),
-                "/control",
-                serde_json::json!({ "action": "invokeCapability" }),
-                &ControlRequestOptions {
-                    is_cancelled: Some(is_cancelled),
-                    ..Default::default()
-                },
-                "测试后台能力请求失败",
-            )
-        });
-
-        backend_ready_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("backend should receive forwarded request before upstream disconnects");
-        let cancel_started = Instant::now();
-        drop(upstream_client);
-
-        let result = forward.join().expect("forward thread");
-        assert!(
-            matches!(result, Err(ControlRequestError::Cancelled)),
-            "expected cancellation failure, got: {:?}",
-            result.map(|value| value.to_string())
-        );
-        assert!(
-            cancel_started.elapsed() < Duration::from_millis(800),
-            "cancellation took too long: {:?}",
-            cancel_started.elapsed()
-        );
-        assert!(
-            backend.join().expect("mock backend thread"),
-            "mock backend should observe EOF after upstream disconnect"
-        );
+        assert_eq!(status, 502);
+        assert_eq!(body["error"]["code"], "FW_APP_CONNECTION_INFO_FAILED");
     }
 
     #[test]
@@ -636,8 +558,8 @@ mod tests {
             .to_string();
         thread::spawn(move || {
             serve_control_listener(listener, "test-control-listener", move |mut stream| {
-                let request = read_http_request(&mut stream);
-                if request.contains("slow-action") {
+                let request = read_control_request(&mut stream).expect("read request");
+                if request.body == b"slow-action" {
                     slow_entered_for_server.notify();
                     let _ = release_slow_for_server.wait_timeout(Duration::from_secs(2));
                 }
