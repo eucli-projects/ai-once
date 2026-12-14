@@ -22,6 +22,10 @@
         {
           "from": "src-tauri/target/resources/assets",
           "to": "assets"
+        },
+        {
+          "from": "fw-capabilities.json",
+          "to": "fw-capabilities.json"
         }
       ]
     },
@@ -45,6 +49,10 @@
         {
           "from": "src-tauri/target/resources/assets",
           "to": "assets"
+        },
+        {
+          "from": "fw-capabilities.json",
+          "to": "fw-capabilities.json"
         }
       ]
     }

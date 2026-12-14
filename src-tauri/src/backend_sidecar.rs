@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,6 +21,8 @@ pub(crate) struct BackendEndpoint {
     pub(crate) url: String,
     pub(crate) token: String,
     pub(crate) protocol_version: u32,
+    #[serde(skip_serializing)]
+    pub(crate) service_connections: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -50,6 +53,17 @@ impl BackendState {
 
     pub(crate) async fn endpoint(&self) -> Result<BackendEndpoint, String> {
         self.process.endpoint("AI Once 后台未就绪").await
+    }
+
+    pub(crate) fn service_connection(
+        &self,
+        protocol: &str,
+        version: &str,
+    ) -> Option<serde_json::Value> {
+        let key = format!("{protocol}@{version}");
+        self.process
+            .current_endpoint()
+            .and_then(|endpoint| endpoint.service_connections.get(&key).cloned())
     }
 }
 
@@ -108,12 +122,21 @@ fn backend_endpoint_from_ready(
         .and_then(|v| v.as_str())
         .filter(|url| url.starts_with("ws://127.0.0.1:"))?
         .to_string();
+    let mut service_connections = HashMap::new();
+    if let Some(services) = value.get("services").and_then(|v| v.as_object()) {
+        for (key, conn) in services {
+            if conn.is_object() {
+                service_connections.insert(key.clone(), conn.clone());
+            }
+        }
+    }
     Some(BackendEndpoint {
         mode: "direct",
         transport: "local-websocket",
         url,
         token: session_token.to_string(),
         protocol_version: 1,
+        service_connections,
     })
 }
 
@@ -149,4 +172,62 @@ fn resolve_backend_sidecar(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     }
 
     Err(format!("AI Once 后台 sidecar 不存在: {exe_name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ready_payload_with_isolated_service_connection() {
+        let ready = serde_json::json!({
+            "type": "ready",
+            "ipc": {
+                "url": "ws://127.0.0.1:41001"
+            },
+            "services": {
+                "text-selection.actions@1.0.0": {
+                    "transport": "http",
+                    "baseUrl": "http://127.0.0.1:41002/fw-services/text-selection.actions/1.0.0",
+                    "auth": {
+                        "type": "bearer",
+                        "token": "service-secret"
+                    }
+                }
+            }
+        });
+
+        let endpoint = backend_endpoint_from_ready(ready, "ws-session-secret")
+            .expect("ready payload with service connection should parse");
+        assert_eq!(endpoint.url, "ws://127.0.0.1:41001");
+        assert_eq!(endpoint.token, "ws-session-secret");
+
+        let conn = endpoint
+            .service_connections
+            .get("text-selection.actions@1.0.0")
+            .expect("service connection must be captured");
+        assert_eq!(conn["transport"], "http");
+        assert_eq!(conn["auth"]["token"], "service-secret");
+
+        let serialized_for_webview =
+            serde_json::to_value(&endpoint).expect("endpoint serializes cleanly");
+        assert!(
+            serialized_for_webview.get("serviceConnections").is_none(),
+            "前端 WebView IPC 不得暴露内部业务服务连接与令牌"
+        );
+    }
+
+    #[test]
+    fn ignores_non_object_or_missing_services_gracefully() {
+        let ready = serde_json::json!({
+            "type": "ready",
+            "ipc": { "url": "ws://127.0.0.1:41003" },
+            "services": {
+                "bad": "not-an-object"
+            }
+        });
+        let endpoint = backend_endpoint_from_ready(ready, "ws-secret")
+            .expect("ready payload without valid services should still parse");
+        assert!(endpoint.service_connections.is_empty());
+    }
 }

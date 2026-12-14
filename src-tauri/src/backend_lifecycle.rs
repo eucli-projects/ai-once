@@ -89,6 +89,10 @@ impl<E: Clone + Send + 'static> BackendProcessState<E> {
         self.inner.set_runtime_error(value);
     }
 
+    pub(crate) fn current_endpoint(&self) -> Option<E> {
+        self.inner.endpoint()
+    }
+
     pub(crate) async fn endpoint(&self, not_ready_message: &str) -> Result<E, String> {
         for _ in 0..ENDPOINT_WAIT_ATTEMPTS {
             self.inner.refresh_child_status().await;

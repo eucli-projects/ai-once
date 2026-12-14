@@ -5,22 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/gorilla/websocket"
-)
-
-const (
-	controlActionInvokeCapability       = "invokeCapability"
-	controlActionQueryCapabilityOptions = "queryCapabilityOptions"
-	forwardTimeoutHeader                = "X-FW-Timeout-Ms"
 )
 
 type rpcServer struct {
@@ -43,13 +34,6 @@ type rpcResponse struct {
 type rpcError struct {
 	Message string `json:"message"`
 }
-type controlRequestBody struct {
-	Action       string          `json:"action"`
-	CapabilityID string          `json:"capabilityId"`
-	Input        *string         `json:"input"`
-	OptionSource string          `json:"optionSource"`
-	Config       json.RawMessage `json:"config"`
-}
 
 func startRPC(svc *service) error {
 	token := strings.TrimSpace(os.Getenv("FW_APP_SESSION_TOKEN"))
@@ -60,12 +44,29 @@ func startRPC(svc *service) error {
 	if err != nil {
 		return err
 	}
+	textSelectionSvc, err := startTextSelectionService(svc)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+	defer textSelectionSvc.close()
+
 	server := &rpcServer{svc: svc, token: token}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.handleWS)
-	mux.HandleFunc("/control", server.handleControl)
 	go func() { _ = http.Serve(ln, mux) }()
-	fmt.Printf("{\"type\":\"ready\",\"ipc\":{\"url\":\"ws://%s\"}}\n", ln.Addr().String())
+
+	readyLine, err := json.Marshal(map[string]any{
+		"type": "ready",
+		"ipc":  map[string]any{"url": "ws://" + ln.Addr().String()},
+		"services": map[string]any{
+			textSelectionServiceKey: textSelectionSvc.connection,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(readyLine))
 	select {}
 }
 
@@ -147,6 +148,16 @@ func (s *rpcServer) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *rpcServer) dispatch(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if method == "aiOnce.ask" {
+		var req AskRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, err
+		}
+		return s.svc.askConcurrent(ctx, req)
+	}
 	s.svc.mu.Lock()
 	defer s.svc.mu.Unlock()
 	if err := s.svc.ensureReady(); err != nil {
@@ -170,12 +181,6 @@ func (s *rpcServer) dispatch(ctx context.Context, method string, params json.Raw
 		}
 		_ = json.Unmarshal(params, &p)
 		return s.svc.refreshModels(ctx, p.ProviderID)
-	case "aiOnce.ask":
-		var req AskRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, err
-		}
-		return s.svc.ask(ctx, req)
 	case "aiOnce.history.list":
 		return s.svc.readHistory()
 	case "aiOnce.history.entry":
@@ -195,102 +200,4 @@ func (s *rpcServer) dispatch(ctx context.Context, method string, params json.Raw
 	default:
 		return nil, fmt.Errorf("未知 RPC: %s", method)
 	}
-}
-
-func writeJSONResponse(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		// 响应头与状态码已写出，无法再回写错误响应；记录到标准错误便于定位。
-		fmt.Fprintf(os.Stderr, "写入 JSON 响应失败: %v\n", err)
-	}
-}
-
-func writeJSONError(w http.ResponseWriter, status int, message string) {
-	writeJSONResponse(w, status, map[string]any{"error": message})
-}
-
-func (s *rpcServer) authorizeControlRequest(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("X-FW-Control-Token") != s.token {
-		writeJSONError(w, http.StatusForbidden, "控制令牌无效")
-		return false
-	}
-	return true
-}
-
-func (s *rpcServer) handleControl(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "控制入口只接受 POST")
-		return
-	}
-	if !s.authorizeControlRequest(w, r) {
-		return
-	}
-	forwardTimeout, hasForwardTimeout, err := parseForwardTimeout(r)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var body controlRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "控制请求不是有效 JSON")
-		return
-	}
-
-	requestCtx := r.Context()
-	if hasForwardTimeout {
-		var cancel context.CancelFunc
-		requestCtx, cancel = context.WithTimeout(requestCtx, forwardTimeout)
-		defer cancel()
-	}
-
-	var result any
-	switch strings.TrimSpace(body.Action) {
-	case controlActionInvokeCapability:
-		input, inputErr := requiredControlText(body.Input, "input")
-		if inputErr != nil {
-			writeJSONError(w, http.StatusBadRequest, inputErr.Error())
-			return
-		}
-		result, err = invokeCapability(requestCtx, s.svc, capabilityInvokeRequest{
-			CapabilityID: body.CapabilityID,
-			Input:        input,
-			Config:       body.Config,
-		})
-	case controlActionQueryCapabilityOptions:
-		result, err = queryCapabilityOptions(s.svc, capabilityQueryOptionsRequest{
-			CapabilityID: body.CapabilityID,
-			OptionSource: body.OptionSource,
-			Config:       body.Config,
-		})
-	default:
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("不支持的控制动作: %s", body.Action))
-		return
-	}
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSONResponse(w, http.StatusOK, result)
-}
-
-// parseForwardTimeout 解析宿主透传的超时预算；缺省时返回 hasTimeout=false，
-// 由 callChatCompletion 按用户配置的 ModelRequestTimeoutSeconds 权威裁决。
-func parseForwardTimeout(r *http.Request) (timeout time.Duration, hasTimeout bool, err error) {
-	raw := strings.TrimSpace(r.Header.Get(forwardTimeoutHeader))
-	if raw == "" {
-		return 0, false, nil
-	}
-	ms, parseErr := strconv.ParseInt(raw, 10, 64)
-	if parseErr != nil || ms <= 0 || ms > math.MaxInt64/int64(time.Millisecond) {
-		return 0, false, errors.New("X-FW-Timeout-Ms 必须是正整数毫秒")
-	}
-	return time.Duration(ms) * time.Millisecond, true, nil
-}
-
-func requiredControlText(value *string, field string) (string, error) {
-	if value == nil || strings.TrimSpace(*value) == "" {
-		return "", fmt.Errorf("%s 不能为空", field)
-	}
-	return strings.TrimSpace(*value), nil
 }
