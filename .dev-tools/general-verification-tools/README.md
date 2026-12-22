@@ -30,4 +30,4 @@
 | `verify-fast` | `verify-static` → `atom-test-property` → `atom-ui-light` | 静态检查、属性测试与轻量界面快检的快速闭环 |
 | `verify-all` | `verify-static` → `verify-unit` → `verify-instances` | 顶层全量闭环：静态、单测与真机实例验证 |
 
-<!-- edm-dep: eucli-run.json @ 219e4b3bf5b4 -->
+<!-- edm-dep: eucli-run.json @ 3f6994bbe399 -->
