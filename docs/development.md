@@ -27,6 +27,8 @@ pnpm run apps:version:check  # 校验版本号一致性
 | `node scripts/run-eucli-actions.mjs verify-static` | 静态门禁：TS/ESLint/Go Lint/Clippy + 密钥扫描 + 版本一致性 |
 | `node scripts/run-eucli-actions.mjs verify-unit` | 全量单测与属性测试（脚本、前端、Go、Rust、工具自测） |
 | `node scripts/run-eucli-actions.mjs package` | 正式编译并装配 Windows 商店基础成品包（zip） |
+| `node scripts/run-eucli-actions.mjs ci-status` | 查看最近 5 次云端 CI 运行状态（`gh run list --limit 5`） |
+| `node scripts/run-eucli-actions.mjs ci-watch` | 按 30 秒间隔跟踪云端 CI 运行直至结束（`gh run watch --interval 30 --exit-status`） |
 | `eucli-run run ai-once verify-fast` | 本地快速闭环：静态检查 + 属性单测 + 轻量界面验收 |
 | `eucli-run run ai-once verify-all` | 本地整仓全量验收：静态 + 全部单测 + 界面快检 + 测试数据真机 + 桌面静默实机 |
 | `eucli-run run ai-once testdata-list` | 查看测试数据生成器预设与主题清单 |
@@ -55,7 +57,10 @@ git switch -c feat/your-feature
 # 2. 本地改完后推分支，自动触发云端 Windows CI 全检与打包
 #    推送 feat/**、fix/**、chore/**、ci/** 会自动触发工作流
 git push -u origin feat/your-feature
-gh run watch
+gh run watch --interval 30 --exit-status
+# 或通过仓根动作统一调用：
+# node scripts/run-eucli-actions.mjs ci-status
+# node scripts/run-eucli-actions.mjs ci-watch
 
 # 3. 确认云端全绿后发起 PR 合入 main 并删除分支
 gh pr create --base main --head feat/your-feature
@@ -63,4 +68,4 @@ gh pr create --base main --head feat/your-feature
 
 <!-- edm-dep: package.json @ 0beebcd10bfc -->
 <!-- edm-dep: fw-app.json @ 7433f2dcdca7 -->
-<!-- edm-dep: eucli-run.json @ 0d51b0c141b4 -->
+<!-- edm-dep: eucli-run.json @ 219e4b3bf5b4 -->
