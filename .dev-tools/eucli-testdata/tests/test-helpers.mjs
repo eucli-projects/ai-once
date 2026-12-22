@@ -12,7 +12,9 @@ export const REPO_ROOT = path.resolve(
 )
 
 export function createTempDir(t, prefix = 'case') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ai-once-testdata-${prefix}-`))
+  const dir = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), `ai-once-testdata-${prefix}-`)),
+  )
   t.after(() => {
     fs.rmSync(dir, { recursive: true, force: true })
   })

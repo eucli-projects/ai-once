@@ -18,7 +18,7 @@
 
 ## `eucli-run` 封装入口
 
-底层原子统一由仓根 `eucli-run.json` 的 `atom-*` 动作声明，封装层只按动作名串行调用：
+下列封装均通过 `node scripts/run-eucli-actions.mjs <动作名>` 直接驱动（与 GitHub Actions 云端 CI 共享同一入口），也可通过 `eucli-run` 调用：
 
 | 封装 | 串行动作 | 用途 |
 | --- | --- | --- |
@@ -28,6 +28,4 @@
 | `verify-fast` | `verify-static` → `atom-test-property` → `atom-ui-light` | 静态检查、属性测试与轻量界面快检的快速闭环 |
 | `verify-all` | `verify-static` → `verify-unit` → `verify-ui-fast` → `atom-inst-testdata` → `atom-desktop-silent` | 顶层全量闭环：静态、单测、界面、测试数据端到端与静默实机 |
 
-封装统一使用 `ProcessStartInfo('cmd.exe')` `/d /c` 的无插值命令形态：只按动作名从 `eucli-run.json` 取值，不做 PowerShell 变量插值，失败立即透传退出码。因此任意封装都可以安全地嵌套引用其他封装；也可在仓库根直接以 `pwsh` 执行同名动作命令完成同样演练。
-
-<!-- edm-dep: eucli-run.json @ 918583fab61f -->
+<!-- edm-dep: eucli-run.json @ 0d51b0c141b4 -->
