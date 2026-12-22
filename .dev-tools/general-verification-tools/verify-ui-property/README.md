@@ -2,9 +2,7 @@
 
 # verify-ui-property：界面级随机属性探索原子
 
-在 `eucli-inst` 临时租约内拉起最新 Go 侧车与 Vite 开发服务器，用确定性 Mulberry32
-伪随机序列驱动无头 `playwright-cli` 对真实页面连续执行多步加权交互，每一步都校验硬
-不变量。同一 `seed` 与 `steps` 必然得到完全相同的动作序列。纯 Node ESM、零第三方依赖。
+在仓内自隔离会话（`.dev-tools/common/localinst/`）内拉起最新 Go 侧车与 Vite 开发服务器，用确定性 Mulberry32 伪随机序列经原生 CDP 驱动无头 Chromium/Edge 对真实页面连续执行多步加权交互，每一步都校验硬不变量。同一 `seed` 与 `steps` 必然得到完全相同的动作序列。纯 Node ESM、零第三方依赖。
 
 ## 调用方式
 
@@ -18,13 +16,8 @@ node .dev-tools/general-verification-tools/verify-ui-property/run.mjs --backend-
 | --- | --- |
 | `--seed <safeInt>` | 非负安全整数伪随机种子，默认 `20261210`；内部以低 32 位驱动 Mulberry32 |
 | `--steps <1..500>` | 随机交互步数，默认 `24` |
-| `--backend-exe <path>` | 复用指定 `ai-once-backend.exe`；缺省在 `os.tmpdir()` 现场编译并在结束后清理 |
+| `--backend-exe <path>` | 复用指定 `ai-once-backend`；缺省在隔离会话临时目录现场编译并在结束后清理 |
 | `-h` / `--help` | 显示帮助 |
-
-- 外层通过 `eucli-inst run --manifest launch/eucli-inst.toml` 托管运行，内层以 `--inner`
-  在 `EUCLI_INST_EVIDENCE_DIR` 内执行，会话名由 `EUCLI_INST_LEASE_ID` 派生；
-- 非法参数立即非零退出；`--inner` 为内部模式，由外层自动调用，无需手工执行；
-- 因 `launch/eucli-inst.toml` 开启了 `git_clean = true`，运行前需保证工作树干净。
 
 ## 动作空间
 
@@ -55,20 +48,16 @@ node .dev-tools/general-verification-tools/verify-ui-property/run.mjs --backend-
 
 ## 故障复现
 
-任一步失败时，内层会：
+任一步失败时，校验器会：
 
 1. 立即截取故障截图 `ui-property-failure.png`；
-2. 写出 `verify-ui-property.report.json`，包含 `seed`、`failedStep`、完整 `trace` 与
-   `reproduceCommand`；
-3. 向 stderr 打印复现命令并以非 0 退出。
+2. 写出 `verify-ui-property.report.json`，包含 `seed`、`failedStep`、完整 `trace` 与 `reproduceCommand`；
+3. 保留故障会话目录并向 stderr 打印复现命令，以非 0 退出。
 
-直接执行报告中的 `reproduceCommand`（同一 `--seed` 与 `--steps`）即可重放同一动作序列。
-
-全部通过时留存终态截图 `ui-property-final.png`（大于 1KB）与 `ok: true` 的报告。
+直接执行报告中的 `reproduceCommand`（同一 `--seed` 与 `--steps`）即可重放同一动作序列。全部通过时留存终态截图 `ui-property-final.png`（大于 1KB）并自动回收会话目录。
 
 ## 隔离与回收
 
-- 外层结束校验 `eucli-inst` 退出码、`protect: clean`、`eucli-inst ls --json` 中本次租约
-  已回收，以及证据目录内的截图、报告参数与完整动作轨迹；
-- 内层 `finally` 必执行 `playwright-cli -s=<session> close` 回收无头浏览器；
-- 侧车编译产物落在 `os.tmpdir()` 并在 `finally` 删除，源码仓不产生构建残留。
+- 结束时校验追踪端口全部关闭、哨兵用户主目录全空与源码工作区零污染；
+- `finally` 必回收无头浏览器、Vite 与 Go 侧车进程树；
+- 侧车编译产物与 Vite 缓存均落在隔离会话临时目录，源码仓零构建残留。

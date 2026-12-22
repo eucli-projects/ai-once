@@ -1,8 +1,8 @@
-> 归属：[开发工具](../../README.md)
+> 归属：[长期验证原子](../README.md)
 
 # verify-testdata：测试数据生成器端到端验收原子
 
-通过真实 `eucli-inst` 隔离实例闭环验收 `.dev-tools/eucli-testdata/` 的产物。纯 Node ESM、零第三方依赖；侧车现场编译到系统临时目录，所有租约与临时目录在 `finally` 中可靠回收，源码工作区零污染。
+通过仓内零依赖自隔离底座 `.dev-tools/common/localinst/` 闭环验收 `.dev-tools/eucli-testdata/` 的产物。纯 Node ESM、零第三方依赖；侧车现场编译到系统临时目录，所有隔离会话与临时目录在 `finally` 中可靠回收，源码工作区零污染。
 
 ## 用法
 
@@ -10,21 +10,21 @@
 node .dev-tools/general-verification-tools/verify-testdata/run.mjs
 ```
 
-退出码：`0` 全部检查通过；`1` 任一检查失败。执行前要求工作树干净（`eucli-inst` 清单声明 `git_clean = true`），且已执行 `pnpm install`（开发桥接需要 Vite）。
+退出码：`0` 全部检查通过；`1` 任一检查失败。执行前需已运行 `pnpm install`（开发桥接需要 Vite）。
 
-## 场景 A：托管租约全链路验收
+## 场景 A：自隔离会话全链路验收
 
-1. 现场编译最新 `backend-go` 侧车到 `os.tmpdir()`；
-2. 通过 `eucli-inst lease acquire` 申请命名租约；
-3. 向 `dirs.data` 灌入 `--preset showcase`，再以 `--append --topics custom-inject` 追加定向标记；
-4. 通过 `eucli-inst up` 拉起真实轻量托管实例（真实 `ai-once-backend.exe` + Vite 开发桥接）；
+1. 现场编译最新 `backend-go` 侧车到系统临时目录；
+2. 通过 `localinst` 创建临时隔离会话并分配空闲本地端口；
+3. 向 `session.dataDir` 灌入 `--preset showcase`，再以 `--append --topics custom-inject` 追加定向标记；
+4. 通过 `scripts/dev-web-harness.mjs` 拉起真实 `ai-once-backend` 与隔离 Vite 开发桥接（`AI_ONCE_VITE_CACHE_DIR` 指向临时目录）；
 5. 读取 `/__ai_once_dev_endpoint`，经真实 WebSocket RPC 核验：
-   - `aiOnce.health`：`ok`、`dataVersion` 与 `dataDir`；
+   - `aiOnce.health`：`ok`、`version` 与 `dataDir`；
    - `aiOnce.data.get`：返回值与生成器落盘的 `data.json` 完全一致；
    - `aiOnce.history.list`：返回值与生成器落盘的 `history.json` 完全一致；
    - `aiOnce.history.entry`：逐条回读全部历史记录，图片 `dataUrl` 解码后与磁盘字节一致且 PNG 文件头合法；
 6. 校验 `history-images/` 下全部 PNG 附件文件头；
-7. 断言 `eucli-inst down` 的 `protectReport.clean === true`，释放租约后 `eucli-inst ls --json` 不再包含该租约。
+7. 停机后断言追踪端口全部关闭、哨兵主目录全空、源码工作区 `git status` 零改动。
 
 ## 场景 B：冻结异常反证、旧版迁移与安全回收
 

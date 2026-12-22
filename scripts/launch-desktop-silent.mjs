@@ -1,32 +1,47 @@
 #!/usr/bin/env node
-// 完整静默实机档启动器：把源应用目录复制到租约临时目录，注入隔离启动配置后静默拉起桌面客户端。
+// 完整静默实机档启动器：把源应用目录复制到隔离临时目录，通过 CLI 参数静默拉起桌面客户端。
 //
-// 纯 Node ESM、零第三方依赖；绝不改写源应用目录。进程树由 eucli-inst 托管，本脚本额外监听
-// 信号与子进程退出，Windows 下用 taskkill /T /F 回收桌面与 WebView2 进程树。
+// 纯 Node ESM、零第三方依赖；支持 CLI 参数与环境变量（优先级 CLI > Env），绝不改写源应用目录。
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 
-const REQUIRED_ENV = [
-  'AI_ONCE_SILENT_APP_DIR',
-  'AI_ONCE_SILENT_TEMP_DIR',
-  'AI_ONCE_SILENT_CDP_PORT',
-  'AI_ONCE_SILENT_INSTANCE',
-  'AI_ONCE_SILENT_DATA_DIR',
-]
+function parseCliArgs(argv) {
+  const out = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    const readVal = (flag) => {
+      if (i + 1 >= argv.length) throw new Error(`参数 ${flag} 缺少取值`)
+      i += 1
+      return argv[i]
+    }
+    if (token === '--app-dir') out.appDir = readVal('--app-dir')
+    else if (token.startsWith('--app-dir=')) out.appDir = token.slice('--app-dir='.length)
+    else if (token === '--temp-dir') out.tempDir = readVal('--temp-dir')
+    else if (token.startsWith('--temp-dir=')) out.tempDir = token.slice('--temp-dir='.length)
+    else if (token === '--data-dir') out.dataDir = readVal('--data-dir')
+    else if (token.startsWith('--data-dir=')) out.dataDir = token.slice('--data-dir='.length)
+    else if (token === '--instance') out.instance = readVal('--instance')
+    else if (token.startsWith('--instance=')) out.instance = token.slice('--instance='.length)
+    else if (token === '--cdp-port') out.cdpPort = readVal('--cdp-port')
+    else if (token.startsWith('--cdp-port=')) out.cdpPort = token.slice('--cdp-port='.length)
+    else throw new Error(`未知参数：${token}`)
+  }
+  return out
+}
 
-function readEnv(name) {
-  const value = String(process.env[name] ?? '').trim()
-  if (!value) throw new Error(`缺少环境变量 ${name}`)
+function readRequired(cliVal, envName) {
+  const value = cliVal !== undefined ? String(cliVal).trim() : String(process.env[envName] ?? '').trim()
+  if (!value) throw new Error(`缺少必需配置（CLI 或环境变量 ${envName}）`)
   return value
 }
 
-function readPort(name) {
-  const raw = readEnv(name)
+function readPort(cliVal, envName) {
+  const raw = readRequired(cliVal, envName)
   const port = Number(raw)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`环境变量 ${name} 不是合法端口：${raw}`)
+    throw new Error(`端口配置不合法（${envName}）：${raw}`)
   }
   return port
 }
@@ -35,11 +50,12 @@ function log(message) {
   process.stderr.write(`[launch-desktop-silent] ${message}\n`)
 }
 
-const sourceAppDir = path.resolve(readEnv('AI_ONCE_SILENT_APP_DIR'))
-const tempDir = path.resolve(readEnv('AI_ONCE_SILENT_TEMP_DIR'))
-const cdpPort = readPort('AI_ONCE_SILENT_CDP_PORT')
-const instance = readEnv('AI_ONCE_SILENT_INSTANCE')
-const dataDir = path.resolve(readEnv('AI_ONCE_SILENT_DATA_DIR'))
+const cli = parseCliArgs(process.argv.slice(2))
+const sourceAppDir = path.resolve(readRequired(cli.appDir, 'AI_ONCE_SILENT_APP_DIR'))
+const tempDir = path.resolve(readRequired(cli.tempDir, 'AI_ONCE_SILENT_TEMP_DIR'))
+const cdpPort = readPort(cli.cdpPort, 'AI_ONCE_SILENT_CDP_PORT')
+const instance = readRequired(cli.instance, 'AI_ONCE_SILENT_INSTANCE')
+const dataDir = path.resolve(readRequired(cli.dataDir, 'AI_ONCE_SILENT_DATA_DIR'))
 
 const sourceExe = path.join(sourceAppDir, 'ai-once.exe')
 if (!fs.existsSync(sourceExe) || !fs.statSync(sourceExe).isFile()) {
@@ -54,13 +70,6 @@ fs.rmSync(runDir, { recursive: true, force: true })
 fs.rmSync(poisonWebviewEnvDir, { recursive: true, force: true })
 fs.mkdirSync(runDir, { recursive: true })
 fs.cpSync(sourceAppDir, runDir, { recursive: true })
-
-const launchConfigPath = path.join(runDir, 'launch.local.json')
-fs.writeFileSync(
-  launchConfigPath,
-  `${JSON.stringify({ instance, dataDir }, null, 2)}\n`,
-  'utf8',
-)
 
 log(`源应用目录：${sourceAppDir}`)
 log(`隔离应用目录：${runDir}`)
@@ -103,16 +112,29 @@ process.on('SIGTERM', () => {
   shutdown(0)
 })
 
-child = spawn(targetExe, ['--fw-launched', '--fw-action', 'hide'], {
-  cwd: runDir,
-  env: {
-    ...process.env,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
-    WEBVIEW2_USER_DATA_FOLDER: poisonWebviewEnvDir,
+child = spawn(
+  targetExe,
+  [
+    '--instance',
+    instance,
+    '--data-dir',
+    dataDir,
+    '--cdp-port',
+    String(cdpPort),
+    '--fw-launched',
+    '--fw-action',
+    'hide',
+  ],
+  {
+    cwd: runDir,
+    env: {
+      ...process.env,
+      WEBVIEW2_USER_DATA_FOLDER: poisonWebviewEnvDir,
+    },
+    stdio: 'inherit',
+    windowsHide: true,
   },
-  stdio: 'inherit',
-  windowsHide: true,
-})
+)
 
 child.on('error', (error) => {
   log(`桌面客户端启动失败：${error.message}`)
