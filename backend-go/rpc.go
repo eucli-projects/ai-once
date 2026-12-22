@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -35,14 +33,11 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-func startRPC(svc *service) error {
-	token := strings.TrimSpace(os.Getenv("FW_APP_SESSION_TOKEN"))
-	if token == "" {
-		token = "dev"
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func startRPC(svc *service, cfg runtimeConfig) error {
+	bindAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	ln, err := net.Listen("tcp", bindAddr)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to bind local websocket %s: %w", bindAddr, err)
 	}
 	textSelectionSvc, err := startTextSelectionService(svc)
 	if err != nil {
@@ -51,10 +46,9 @@ func startRPC(svc *service) error {
 	}
 	defer textSelectionSvc.close()
 
-	server := &rpcServer{svc: svc, token: token}
+	server := &rpcServer{svc: svc, token: cfg.Token}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.handleWS)
-	go func() { _ = http.Serve(ln, mux) }()
 
 	readyLine, err := json.Marshal(map[string]any{
 		"type": "ready",
@@ -64,10 +58,11 @@ func startRPC(svc *service) error {
 		},
 	})
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	fmt.Println(string(readyLine))
-	select {}
+	return http.Serve(ln, mux)
 }
 
 func (s *rpcServer) handleWS(w http.ResponseWriter, r *http.Request) {

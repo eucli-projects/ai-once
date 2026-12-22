@@ -1,16 +1,33 @@
 package main
 
-import "log"
+import (
+	"log"
+	"os"
+)
 
 func main() {
-	svc, err := newService()
+	if err := run(); err != nil {
+		log.Printf("fatal %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := parseRuntimeConfig(os.Args[1:], os.LookupEnv)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+
+	dirLock, err := acquireDataDirLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dirLock.Close() }()
+
+	svc := &service{dataDir: cfg.DataDir}
 	if err := svc.ensureReady(); err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err := startRPC(svc); err != nil {
-		log.Fatal(err)
-	}
+
+	return startRPC(svc, cfg)
 }

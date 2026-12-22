@@ -25,10 +25,14 @@ function withTempApp(localConfig, fn) {
   }
 }
 
-function devPortIn(root) {
+function devPortIn(root, extraEnv = {}) {
   const lib = new URL('file:///' + path.join(root, 'scripts', 'lib', 'launch-config.mjs').replaceAll('\\', '/')).href
+  const env = { ...process.env }
+  delete env.AI_ONCE_DEV_SERVER_PORT
+  Object.assign(env, extraEnv)
   return spawnSync(process.execPath, ['--input-type=module', '-e', `import { devServerPort } from ${JSON.stringify(lib)}; console.log(devServerPort())`], {
     encoding: 'utf8',
+    env,
   })
 }
 
@@ -40,17 +44,26 @@ test('没有本地启动配置时前端开发服务器用默认端口', () => {
   })
 })
 
-test('本地启动配置的 devServerPort 生效', () => {
+test('本地启动配置的 devServerPort 生效，且环境变量优先于本地启动配置', () => {
   withTempApp('{ "instance": "012-fix", "devServerPort": 20001 }', root => {
-    const child = devPortIn(root)
-    assert.equal(child.status, 0, child.stderr)
-    assert.equal(child.stdout.trim(), '20001')
+    const fromFile = devPortIn(root)
+    assert.equal(fromFile.status, 0, fromFile.stderr)
+    assert.equal(fromFile.stdout.trim(), '20001')
+
+    const fromEnv = devPortIn(root, { AI_ONCE_DEV_SERVER_PORT: '20099' })
+    assert.equal(fromEnv.status, 0, fromEnv.stderr)
+    assert.equal(fromEnv.stdout.trim(), '20099')
   })
 })
 
 test('非法端口直接报错，不回退默认值', () => {
   withTempApp('{ "devServerPort": 0 }', root => {
     const child = devPortIn(root)
+    assert.notEqual(child.status, 0)
+    assert.match(child.stderr, /devServerPort 不合法/)
+  })
+  withTempApp('{ "devServerPort": 20001 }', root => {
+    const child = devPortIn(root, { AI_ONCE_DEV_SERVER_PORT: '0' })
     assert.notEqual(child.status, 0)
     assert.match(child.stderr, /devServerPort 不合法/)
   })
