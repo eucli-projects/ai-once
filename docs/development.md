@@ -19,20 +19,48 @@ pnpm run apps:version:check  # 校验版本号一致性
 
 ## 自动化验证
 
-自动化验证统一由仓库根 `eucli-run.json` 编排，在仓库根执行：
+本地与云端共享同一套基于仓根 `eucli-run.json` 的动作清单，既可以通过 `eucli-run` 调用，也可以直接通过仓库内置的零依赖动作执行器运行：
 
-```powershell
-eucli-run run ai-once verify-fast     # 快速闭环：静态检查 + 属性单测 + 轻量界面验收
-eucli-run run ai-once verify-all      # 整仓全量验收：静态 + 全部单测 + 界面快检 + 测试数据真机 + 桌面静默实机
-eucli-run run ai-once testdata-list   # 查看测试数据生成器的预设与主题清单
-```
+| 命令 | 用途 |
+| --- | --- |
+| `node scripts/run-eucli-actions.mjs --list` | 查看全部可用动作名 |
+| `node scripts/run-eucli-actions.mjs verify-static` | 静态门禁：TS/ESLint/Go Lint/Clippy + 密钥扫描 + 版本一致性 |
+| `node scripts/run-eucli-actions.mjs verify-unit` | 全量单测与属性测试（脚本、前端、Go、Rust、工具自测） |
+| `node scripts/run-eucli-actions.mjs package` | 正式编译并装配 Windows 商店基础成品包（zip） |
+| `eucli-run run ai-once verify-fast` | 本地快速闭环：静态检查 + 属性单测 + 轻量界面验收 |
+| `eucli-run run ai-once verify-all` | 本地整仓全量验收：静态 + 全部单测 + 界面快检 + 测试数据真机 + 桌面静默实机 |
+| `eucli-run run ai-once testdata-list` | 查看测试数据生成器预设与主题清单 |
 
-底层 `atom-*` 原子可单独直调，上层 `verify-*` 薄封装只按动作名引用编排；完整契约以 `eucli-run.json` 为准，本文不重复抄写参数细节：
+底层 `atom-*` 原子与上层 `verify-*` 自由叠层封装的真实契约以 `eucli-run.json` 为准；各原子职责、参数与测试数据生成器的完整用法见：
 
 - [开发工具入口](../.dev-tools/README.md)：开发工具目录总览
 - [长期验证原子](../.dev-tools/general-verification-tools/README.md)：原子清单与 `verify-*` 封装关系
 - [测试数据生成器](../.dev-tools/eucli-testdata/README.md)：预设、主题与生成器 CLI
 
+## Windows 云端 CI 与分支协作流
+
+仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 GitHub Actions `windows-latest` 上运行薄外壳云端验证（直接调用 `node scripts/run-eucli-actions.mjs`）：
+
+- **云端自动执行**：`verify-static`（静态检查、密钥扫描、版本校验）→ `verify-unit`（全量单测与属性测试）→ `package`（Windows 正式编译、元数据核验与成品 zip 打包，并上传 14 天构建产物）。
+- **暂留本地边界**：依赖 `eucli-inst` 租约的界面与静默实机验收（`verify-ui-fast`、`atom-inst-testdata`、`atom-desktop-silent`）暂维持本地执行，不强塞进云端 CI。
+
+推荐日常协作流程：
+
+```powershell
+# 1. 从最新 main 开独立开发分支（main 保持干净，不直接提交）
+git switch main
+git pull --ff-only
+git switch -c feat/your-feature
+
+# 2. 本地改完后推分支，自动触发云端 Windows CI 全检与打包
+#    推送 feat/**、fix/**、chore/**、ci/** 会自动触发工作流
+git push -u origin feat/your-feature
+gh run watch
+
+# 3. 确认云端全绿后发起 PR 合入 main 并删除分支
+gh pr create --base main --head feat/your-feature
+```
+
 <!-- edm-dep: package.json @ 0beebcd10bfc -->
 <!-- edm-dep: fw-app.json @ 7433f2dcdca7 -->
-<!-- edm-dep: eucli-run.json @ 918583fab61f -->
+<!-- edm-dep: eucli-run.json @ 0d51b0c141b4 -->
