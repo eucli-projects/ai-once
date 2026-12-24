@@ -4,7 +4,12 @@
 
 **职责边界**
 - 负责：一次性 AI 问答、多供应商与多空间模板管理；对外分别暴露宿主快捷命令（打开应用界面）与 `text-selection.actions@1.0.0` 划词动作业务服务（供任意遵循该协议的消费方直连调用）。桌面壳仅保存数据目录指针，业务数据由本地后台管理。
-- 不负责：长会话工作台功能及发版事务/远程凭据管理（发版由外部发布协议工具负责）。
+- 不负责：长会话工作台功能及人工维护远程发布凭据（商店化封装、校验、GitHub Release 发布与商店目录更新由本仓 GitHub Actions 云端发布流程 `.github/workflows/release.yml` 依托 `eucli-projects/release-workflows` 完成，零外部私有 CLI 依赖）。
+
+## 发布（Release）
+
+- **默认方式（云端发布）**：手动触发 `.github/workflows/release.yml`（依托 `eucli-projects/release-workflows`，零外部私有 CLI 依赖）。预演执行 `gh workflow run release.yml -f dry_run=true`，正式发布执行 `gh workflow run release.yml`；成品会发布到本仓 GitHub Releases，并自动更新 `eucli-projects/fast-window-plugins-download` 的 `catalog.json`（组织公开仓自动继承 `INDEX_REPO_TOKEN`）。
+- **可选方式（本地发布）**：仅在明确要求本地执行时，先运行 `pnpm run build:app:package` 产出原始成品包，再使用同一套零依赖 `eucli-projects/release-workflows` 引擎执行 `node <release-workflows>/bin/release.mjs fw-app --repo . --app-dir . --raw-zip <zip> --dry-run`（移除 `--dry-run` 为正式执行），不使用已退役的旧版外部发布 CLI。
 
 ## 导航
 
