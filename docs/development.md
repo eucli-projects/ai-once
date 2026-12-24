@@ -24,8 +24,8 @@ pnpm run apps:version:check  # 校验版本号一致性
 | 命令 | 用途 |
 | --- | --- |
 | `node scripts/run-eucli-actions.mjs --list` | 查看全部可用动作名 |
-| `node scripts/run-eucli-actions.mjs verify-static` | 静态门禁：TS/ESLint/Go Lint/Clippy + 密钥扫描 + 版本一致性 |
-| `node scripts/run-eucli-actions.mjs verify-unit` | 全量单测与属性测试（脚本、前端、Go、Rust、测试数据、隔离底座、`ci-route` 与 `dev-preview` 自测） |
+| `node scripts/run-eucli-actions.mjs verify-static` | 静态门禁：TS/ESLint/Go Lint/Clippy + 密钥扫描 + 文档一跳门禁 + 版本一致性 |
+| `node scripts/run-eucli-actions.mjs verify-unit` | 全量单测与属性测试（脚本、前端、Go、Rust、文档体检、测试数据、隔离底座、`ci-route` 与 `dev-preview` 自测） |
 | `node scripts/run-eucli-actions.mjs dev-preview` | 一键拉起本地隔离桌面预览实例（详情见 [`.dev-tools/dev-preview/README.md`](../.dev-tools/dev-preview/README.md)） |
 | `node scripts/run-eucli-actions.mjs verify-instances` | 默认路由到云端 CI 执行全量真机实例闭环（未提交/未推送时拦截并提示） |
 | `node scripts/run-eucli-actions.mjs verify-instances-local` | 本机兜底：真机实例闭环（多实例隔离自检 + 测试数据端到端 + 界面快检/属性探索 + 静默桌面实机） |
@@ -50,7 +50,7 @@ pnpm run apps:version:check  # 校验版本号一致性
 
 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 GitHub Actions `windows-latest` 上运行全量云端验证（直接调用 `node scripts/run-eucli-actions.mjs`）：
 
-- **云端自动执行**：`verify-static`（静态检查、密钥扫描、版本校验）→ `verify-unit`（全量单测与属性测试）→ `package`（Windows 正式编译、元数据核验与成品 zip 打包）→ `verify-instances-local`（基于仓内自隔离底座 `.dev-tools/common/localinst/` 与原生 CDP 的多实例隔离、测试数据真机、界面快检/属性探索及静默桌面实机验收，避免触发 `ci-route` 防递归守卫）→ 上传 14 天构建产物。
+- **云端自动执行**：`verify-static`（静态检查、密钥扫描、文档一跳门禁、版本校验）→ `verify-unit`（全量单测与属性测试，含 `atom-test-doc-check`）→ `package`（Windows 正式编译、元数据核验与成品 zip 打包）→ `verify-instances-local`（基于仓内自隔离底座 `.dev-tools/common/localinst/` 与原生 CDP 的多实例隔离、测试数据真机、界面快检/属性探索及静默桌面实机验收，避免触发 `ci-route` 防递归守卫）→ 上传 14 天构建产物。同时由独立轻量工作流 [`.github/workflows/doc-check.yml`](../.github/workflows/doc-check.yml) 调用 `eucli-doc-manager` 共享可复用工作流在十余秒内完成严格文档体检（纯 `**/*.md` 文档变更自动跳过重型 `ci.yml`）。
 
 推荐日常协作流程：
 
@@ -74,4 +74,4 @@ gh pr create --base main --head feat/your-feature
 
 <!-- edm-dep: package.json @ 0beebcd10bfc -->
 <!-- edm-dep: fw-app.json @ 7433f2dcdca7 -->
-<!-- edm-dep: eucli-run.json @ 29a8cabaeb1f -->
+<!-- edm-dep: eucli-run.json @ dd43b63f5dd5 -->
