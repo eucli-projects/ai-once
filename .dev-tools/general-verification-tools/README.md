@@ -39,4 +39,4 @@
 - `atom-test-dev-preview`：本地隔离预览启动器（[`.dev-tools/dev-preview/`](../dev-preview/README.md)）离线单测；
 - `dev-preview`：一键拉起本地隔离桌面预览实例（详见 [`dev-preview/README.md`](../dev-preview/README.md)）。
 
-<!-- edm-dep: eucli-run.json @ 29a8cabaeb1f -->
+<!-- edm-dep: eucli-run.json @ dd43b63f5dd5 -->
