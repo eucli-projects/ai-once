@@ -61,43 +61,70 @@ jobs:
       - name: Verify app version consistency
         run: pnpm run apps:version:check
 
+      - name: Run frontend and build script unit tests
+        run: pnpm run test
+
+      - name: Run Go backend unit tests
+        run: go -C backend-go test -count=1 ./...
+
       - name: Build & package Windows raw ZIP
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p .tmp
-          pnpm run --silent build:app:package > .tmp/package-result.json
-          cat .tmp/package-result.json
-          node -e '
+          TMP_CREATED=0
+          if [ ! -d .tmp ]; then
+            mkdir -p .tmp
+            TMP_CREATED=1
+          fi
+          RECEIPT_FILE=".tmp/package-result.json"
+          cleanup() {
+            rm -f "${RECEIPT_FILE}"
+            if [ "${TMP_CREATED}" = "1" ] && [ -d .tmp ] && [ -z "$(ls -A .tmp)" ]; then
+              rmdir .tmp
+            fi
+          }
+          trap cleanup EXIT
+          pnpm run --silent build:app:package > "${RECEIPT_FILE}"
+          cat "${RECEIPT_FILE}"
+          RECEIPT_FILE="${RECEIPT_FILE}" TMP_CREATED="${TMP_CREATED}" node -e '
             const fs = require("node:fs");
             const path = require("node:path");
-            const raw = fs.readFileSync(".tmp/package-result.json", "utf8").trim();
-            const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-            const jsonLine = [...lines].reverse().find((line) => line.startsWith("{") && line.endsWith("}"));
-            if (!jsonLine) {
-              throw new Error(`No JSON receipt found in build:app:package stdout:\n${raw}`);
+            const receiptFile = process.env.RECEIPT_FILE;
+            const tmpCreated = process.env.TMP_CREATED === "1";
+            try {
+              const raw = fs.readFileSync(receiptFile, "utf8").trim();
+              const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+              const jsonLine = [...lines].reverse().find((line) => line.startsWith("{") && line.endsWith("}"));
+              if (!jsonLine) {
+                throw new Error(`No JSON receipt found in build:app:package stdout:\n${raw}`);
+              }
+              const receipt = JSON.parse(jsonLine);
+              const zipPath = typeof receipt.zipPath === "string" ? receipt.zipPath.trim() : "";
+              if (!zipPath) {
+                throw new Error(`Missing zipPath in build:app:package JSON receipt: ${jsonLine}`);
+              }
+              if (path.extname(zipPath).toLowerCase() !== ".zip") {
+                throw new Error(`Expected .zip artifact from zipPath, got: ${zipPath}`);
+              }
+              if (!fs.existsSync(zipPath)) {
+                throw new Error(`Packaged ZIP does not exist: ${zipPath}`);
+              }
+              const stat = fs.statSync(zipPath);
+              if (!stat.isFile() || stat.size === 0) {
+                throw new Error(`Packaged ZIP is empty or not a regular file: ${zipPath}`);
+              }
+              const outDir = "release-raw-artifact";
+              fs.rmSync(outDir, { recursive: true, force: true });
+              fs.mkdirSync(outDir, { recursive: true });
+              const dest = path.join(outDir, path.basename(zipPath));
+              fs.copyFileSync(zipPath, dest);
+              console.log(`Staged raw app ZIP: ${dest} (${stat.size} bytes)`);
+            } finally {
+              fs.rmSync(receiptFile, { force: true });
+              if (tmpCreated && fs.existsSync(".tmp") && fs.readdirSync(".tmp").length === 0) {
+                fs.rmdirSync(".tmp");
+              }
             }
-            const receipt = JSON.parse(jsonLine);
-            const zipPath = typeof receipt.zipPath === "string" ? receipt.zipPath.trim() : "";
-            if (!zipPath) {
-              throw new Error(`Missing zipPath in build:app:package JSON receipt: ${jsonLine}`);
-            }
-            if (path.extname(zipPath).toLowerCase() !== ".zip") {
-              throw new Error(`Expected .zip artifact from zipPath, got: ${zipPath}`);
-            }
-            if (!fs.existsSync(zipPath)) {
-              throw new Error(`Packaged ZIP does not exist: ${zipPath}`);
-            }
-            const stat = fs.statSync(zipPath);
-            if (!stat.isFile() || stat.size === 0) {
-              throw new Error(`Packaged ZIP is empty or not a regular file: ${zipPath}`);
-            }
-            const outDir = "release-raw-artifact";
-            fs.rmSync(outDir, { recursive: true, force: true });
-            fs.mkdirSync(outDir, { recursive: true });
-            const dest = path.join(outDir, path.basename(zipPath));
-            fs.copyFileSync(zipPath, dest);
-            console.log(`Staged raw app ZIP: ${dest} (${stat.size} bytes)`);
           '
 
       - name: Upload raw app ZIP artifact
