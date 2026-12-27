@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"os"
 )
@@ -15,6 +18,10 @@ func main() {
 func run() error {
 	cfg, err := parseRuntimeConfig(os.Args[1:], os.LookupEnv)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println("usage: ai-once-backend -data-dir <dir> -token <token> [-port <0|1024-65535>]")
+			return nil
+		}
 		return err
 	}
 
