@@ -137,14 +137,25 @@ class AiOnceDirectClient implements DirectClient {
         entry.cleanup?.()
         reject(error)
       }
-      const cancelBackend = () => {
-        if (active.readyState === WebSocket.OPEN) active.send(JSON.stringify({ id, type: 'cancel' }))
+      const sendCancelFrame = () => {
+        if (active.readyState !== WebSocket.OPEN) return
+        try {
+          active.send(JSON.stringify({ id, type: 'cancel' }))
+        } catch (error) {
+          this.markDisconnected(
+            active,
+            error instanceof Error ? error : new Error('后台连接已关闭'),
+          )
+        }
       }
       const onAbort = () => {
-        try { cancelBackend() } catch {}
         rejectRequest(abortError())
+        sendCancelFrame()
       }
-      const timer = setTimeout(() => { try { cancelBackend() } catch {}; rejectRequest(new Error('后台请求超时')) }, normalizeRequestTimeoutMs(options?.timeoutMs))
+      const timer = setTimeout(() => {
+        rejectRequest(new Error('后台请求超时'))
+        sendCancelFrame()
+      }, normalizeRequestTimeoutMs(options?.timeoutMs))
       const cleanup = options?.signal ? () => options.signal?.removeEventListener('abort', onAbort) : undefined
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, cleanup })
       options?.signal?.addEventListener('abort', onAbort, { once: true })

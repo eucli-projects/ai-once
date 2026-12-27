@@ -1,8 +1,8 @@
-> 归属：[长期验证原子](../README.md)
+> 归属：[应用验证插件](../README.md)
 
 # verify-desktop-silent：完整静默实机档桌面验收
 
-在仓内自隔离会话（`.dev-tools/common/localinst/`）内组装独立桌面副本，以 `--instance <id> --data-dir <dir> --cdp-port <port> --fw-launched --fw-action hide` 静默启动真实 Tauri 客户端与 WebView2 远程调试端口，通过原生 CDP 与 Win32 进程/窗口探针完成真机验收。纯 Node ESM、零第三方依赖。
+在仓内自隔离会话（`.dev-tools/common/node-cdp/`）内组装独立桌面副本，以 `--instance <id> --data-dir <dir> --cdp-port <port> --fw-launched --fw-action hide` 静默启动真实 Tauri 客户端与 WebView2 远程调试端口，通过原生 CDP 与 Win32 进程/窗口探针完成真机验收。纯 Node ESM、零第三方依赖。
 
 ## 调用方式
 

@@ -140,6 +140,7 @@ export default tseslint.config(
       'backend-go/**',
       '.tmp/**',
       'scripts/**',
+      '.dev-tools/**',
     ],
   },
   {
@@ -152,6 +153,12 @@ export default tseslint.config(
   })),
   {
     files: SOURCE_FILES,
+    languageOptions: {
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
     linterOptions: {
       // 不追溯存量注释：本配置只关心现行规则是否被违反。
       reportUnusedDisableDirectives: 'off',
@@ -167,7 +174,8 @@ export default tseslint.config(
           caughtErrorsIgnorePattern: '^_',
         },
       ],
-      'no-empty': ['error', { allowEmptyCatch: true }],
+      '@typescript-eslint/no-floating-promises': 'error',
+      'no-empty': ['error', { allowEmptyCatch: false }],
     },
   },
   // 未登记在历史清单中的文件：三条治理规则全部硬拦截。

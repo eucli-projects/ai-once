@@ -23,8 +23,8 @@
 
 Go 侧车（`ai-once-backend`）也独立支持 `-data-dir` / `-token` / `-port`（优先级 `CLI > Env > 默认值`，对应 `FW_APP_DATA_DIR` / `FW_APP_SESSION_TOKEN` / `FW_APP_PORT`），并在 `<dataDir>/.ai-once.lock` 施加进程级独占锁，冲突时以 `AI_ONCE_DATA_DIR_IN_USE` 立即退出。
 
-所有隔离验证均直接基于仓内零依赖底座 `.dev-tools/common/localinst/` 执行，见
-[verify-isolation](../.dev-tools/general-verification-tools/verify-isolation/README.md)、
+所有隔离验证均直接基于仓内零依赖底座 `.dev-tools/common/node-cdp/` 执行，见
+[verify-app-isolation](../.dev-tools/general-verification-tools/verify-app-isolation/README.md)、
 [verify-ui-light](../.dev-tools/general-verification-tools/verify-ui-light/README.md) 与
 [verify-desktop-silent](../.dev-tools/general-verification-tools/verify-desktop-silent/README.md)。
 
