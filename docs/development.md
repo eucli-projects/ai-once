@@ -41,7 +41,7 @@ pnpm run apps:version:check  # 校验版本号一致性
 底层 `atom-*` 原子与上层 `verify-*` 自由叠层封装的真实契约以 `eucli-run.json` 为准；各原子职责与用法见：
 
 - [开发工具总索引](../.dev-tools/README.md)：纯 Go 治理底座与应用工具总览
-- [跨平台动作执行器](../.dev-tools/cmd/run-actions/README.md)：`eucli-run.json` 串行编排与防环守卫
+- [跨平台动作执行器](../.dev-tools/cmd/run-actions/README.md)：`eucli-run.json` 串行/有界并行编排与防环守卫
 - [默认云端 CI 路由器](../.dev-tools/cmd/ci-route/README.md)：`verify-all`/`verify-instances` 默认路由与防递归守卫
 - [共享支撑底座](../.dev-tools/common/README.md)：Go 公共底座与 `node-cdp` 共享模块
 - [本地隔离预览启动器](../.dev-tools/dev-preview/README.md)：一键拉起隔离桌面预览实例
