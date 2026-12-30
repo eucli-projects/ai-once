@@ -21,4 +21,4 @@
 go -C .dev-tools run ./cmd/run-actions --root .. atom-test-app-plugins
 ```
 
-<!-- edm-dep: eucli-run.json @ b820a1136e20 -->
+<!-- edm-dep: eucli-run.json @ ecb2f4e77900 -->
