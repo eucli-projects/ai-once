@@ -68,6 +68,6 @@ gh pr create --base main --head feat/your-feature
 go -C .dev-tools run ./cmd/run-actions --root .. ci-watch
 ```
 
-<!-- edm-dep: package.json @ 0beebcd10bfc -->
+<!-- edm-dep: package.json @ 4051cdf4d80a -->
 <!-- edm-dep: fw-app.json @ 7433f2dcdca7 -->
 <!-- edm-dep: eucli-run.json @ ecb2f4e77900 -->
